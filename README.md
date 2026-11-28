@@ -2,7 +2,6 @@
 
 [![Build](https://github.com/yandc1223/grading-workshop/actions/workflows/build-release.yml/badge.svg)](https://github.com/yandc1223/grading-workshop/actions/workflows/build-release.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Downloads](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/yandc1223/grading-workshop/main/metrics/badge.json)](https://github.com/yandc1223/grading-workshop/releases)
 
 > 面向中小学教师的全智能阅卷系统，支持两种工作模式：**网阅模式**上传题干与答案即可自动生成题目信息、自动定位网页上的答案区与打分框、批量填分提交并实时回显识别结果，随时可暂停续批；**本地阅卷**上传答题卡后自动识别姓名与准考证号、按笔迹归类同一考生、逐份识别作答区域，最终导出留痕 PDF 与成绩 Excel。
 
@@ -11,10 +10,6 @@
 阅卷工坊把可离线部署的多模态模型包装成教师可直接操作的阅卷台。日常最耗时的四件事——题目信息录入、网页控件定位、逐份填分提交、答卷归属判断——都由程序自动完成，教师只需在关键环节确认。所有项目数据保存在程序同级的 `data/` 目录，不经过任何中转服务器；模型只通过标准 OpenAI 兼容接口（`/v1/chat/completions`）调用，可指向本机 Ollama、局域网推理服务或你信任的云端服务。
 
 ---
-
-## 下载趋势
-
-![下载趋势](metrics/downloads.svg)
 
 ## 界面预览
 
