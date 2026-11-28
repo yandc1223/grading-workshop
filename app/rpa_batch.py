@@ -56,7 +56,7 @@ class OnlineQuestion(BaseModel):
     @model_validator(mode="after")
     def valid_step(self):
         if self.step > self.full_score:
-            raise ValueError("计分步长不能超过满分")
+            raise ValueError("分度值不能超过满分")
         return self
 
     def grading_context(self) -> tuple[ProjectMeta, Question]:

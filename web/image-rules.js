@@ -153,7 +153,7 @@ function bindImageRules() {
       needsCheck = !choice && (settings.sub_count == null || settings.full_score == null);
       hasSavedMaterials = true;
       if (roles.includes('prompt')) {
-        const labels = {grade:'年级', subject:'科目', question_type:'题型', sub_count:'小题数', full_score:'满分', step:'步长'};
+        const labels = {grade:'年级', subject:'科目', question_type:'题型', sub_count:'小题数', full_score:'满分', step:'分度值'};
         const fields = Object.keys(settings).map(key => labels[key]);
         setStatus(fields.length ? '已填写题目设置 · ' + fields.join('、') : '题目设置沿用当前值');
       }

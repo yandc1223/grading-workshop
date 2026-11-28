@@ -24,7 +24,7 @@ LABELS = ("答案区", "换卷标识", "得分框", "提交框")
 TOOLBAR = (*LABELS, "完成", "退出")
 HINTS = ("拖动框出学生作答区域", "建议框住每份唯一的卷号或答卷编号，用于填分和换卷核对",
          "单击实际输入分数的位置", "单击提交按钮的位置")
-COLORS = [(224, 43, 113), (119, 56, 184), (20, 116, 190), (12, 151, 90)]
+COLORS = [(37, 83, 189), (119, 56, 184), (17, 109, 131), (12, 126, 87)]
 SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
 
 
@@ -237,7 +237,7 @@ class Picker:
     def _answer_box(self, dc, rect: tuple[int, int, int, int]) -> None:
         left, top, right, bottom = rect
         width, height = right - left, bottom - top
-        color = win32api.RGB(225, 80, 151)
+        color = win32api.RGB(*COLORS[0])
         with ExitStack() as stack:
             stack.callback(gui.RestoreDC, dc, gui.SaveDC(dc))
             source = gui.CreateCompatibleDC(dc)

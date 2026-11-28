@@ -11,11 +11,14 @@
 <div class="app">
 
   <header>
+    <div class="workspace-brand">
+      <span class="brand-mark" aria-hidden="true"></span><span>阅卷工坊</span>
+    </div>
     <div class="model-tools">
-      <button class="sm" id="btnSettings">模型设置</button>
       <span class="pill warn" id="modelPill" role="status" aria-label="正在检测模型连接">
         <span class="model-name">模型</span><span class="model-connection">检测中</span>
       </span>
+      <button class="sm" id="btnSettings">模型设置</button>
     </div>
     <nav class="tabs" aria-label="阅卷模式">
       <button class="tab active" data-view="rpa" aria-current="page">网阅模式</button>
@@ -53,7 +56,7 @@
             <div><h1 id="examTitle">本地阅卷</h1><p id="examMeta">导入答题卡后，在预览中框选作答区域</p></div>
             <div class="local-paper-actions">
               <button class="sm outline" id="btnPairCards" type="button" disabled>答题卡分组</button>
-              <button class="sm yellow" id="btnDetectCard" type="button" disabled>自动识别答题区域</button>
+              <button class="sm emphasis" id="btnDetectCard" type="button" disabled>自动识别答题区域</button>
             </div>
           </div>
           <div class="canvas-tools">
@@ -107,16 +110,13 @@
                   </div>
                 </div>
               </div>
-              <div class="field"><label for="f-step">步长</label>
-                <div class="number-with-unit">
-                  <div class="score-stepper">
-                    <input id="f-step" type="number" min="0.01" step="any" aria-label="步长（分）">
-                    <div class="score-arrows">
-                      <button type="button" data-delta="0.5" aria-label="步长增加 0.5 分"></button>
-                      <button type="button" data-delta="-0.5" aria-label="步长减少 0.5 分"></button>
-                    </div>
+              <div class="field"><label for="f-step">分度值</label>
+                <div class="score-stepper">
+                  <input id="f-step" type="number" min="0.01" step="any">
+                  <div class="score-arrows">
+                    <button type="button" data-delta="0.5" aria-label="分度值增加 0.5"></button>
+                    <button type="button" data-delta="-0.5" aria-label="分度值减少 0.5"></button>
                   </div>
-                  <span aria-hidden="true">分</span>
                 </div>
               </div>
             </div>
@@ -139,7 +139,7 @@
                 <h2 id="rulesTitle"><span class="tool-icon icon-pencil" aria-hidden="true"></span>评分规则</h2>
                 <div class="rule-tools">
                   <button class="sm" id="btnExtra" aria-expanded="false" aria-controls="extraField">＋ 规则补充</button>
-                  <button class="sm yellow" id="btnDraft">起草评分规则</button>
+                  <button class="sm emphasis" id="btnDraft">起草评分规则</button>
                 </div>
               </div>
               <div id="localBubbleRules" hidden></div>
@@ -166,7 +166,7 @@
                 <label class="rpa-check"><input id="localDoublePass" type="checkbox">启用双评</label>
               </div>
               <button class="primary" id="btnTrial">试运行当前页</button>
-              <button class="teal" id="btnGrade">开始批量自动阅卷</button>
+              <button class="commit" id="btnGrade">开始批量自动阅卷</button>
               <button class="danger" id="btnCancel" hidden>停止批量阅卷</button>
             </section>
           </div>
@@ -188,18 +188,18 @@
               </form>
               <form id="rpaQuestionForm" class="rpa-setup">
                 <div class="panel-title rpa-question-title">
-                  <h2><span class="tool-icon icon-paper" aria-hidden="true"></span>题目设置</h2>
-                  <select class="rpa-speed" id="rpaSpeed" aria-label="阅卷速度" title="切换速度后请重新试运行" disabled>
-                    <option value="fast">快速（选择题、填空题）</option>
-                    <option value="standard" selected>标准（分析题）</option>
-                  </select>
+                  <h2>题目资料</h2>
                   <div class="rpa-compact-actions">
                     <button class="sm" type="button" id="btnRpaSave" aria-expanded="false" aria-controls="questionMenu">切换题目 ▾</button>
-                    <button class="sm yellow" type="button" id="btnRpaNew">＋ 新题目</button>
+                    <button class="sm emphasis" type="button" id="btnRpaNew">＋ 新题目</button>
                     <div id="questionMenu" hidden></div>
                   </div>
                 </div>
                 <div class="question-fields">
+                  <div class="field rpa-speed-field"><label for="rpaSpeed">阅卷速度</label><select class="rpa-speed" id="rpaSpeed" title="切换速度后请重新试运行" disabled>
+                    <option value="fast">快速（选择题、填空题）</option>
+                    <option value="standard" selected>标准（分析题）</option>
+                  </select></div>
                   <div class="field"><label for="onlineGrade">年级</label><select id="onlineGrade"></select></div>
                   <div class="field"><label for="onlineSubject">科目</label><select id="onlineSubject" data-choice="subject" required></select></div>
                   <div class="field"><label for="onlineType">题型</label><select id="onlineType" data-choice="type" required></select></div>
@@ -221,16 +221,13 @@
                       </div>
                     </div>
                   </div>
-                  <div class="field"><label for="onlineStep">步长</label>
-                    <div class="number-with-unit">
-                      <div class="score-stepper">
-                        <input id="onlineStep" type="number" min="0.01" max="1000" step="any" required aria-label="步长（分）">
-                        <div class="score-arrows">
-                          <button type="button" data-delta="0.5" aria-label="步长增加 0.5 分"></button>
-                          <button type="button" data-delta="-0.5" aria-label="步长减少 0.5 分"></button>
-                        </div>
+                  <div class="field"><label for="onlineStep">分度值</label>
+                    <div class="score-stepper">
+                      <input id="onlineStep" type="number" min="0.01" max="1000" step="any" required>
+                      <div class="score-arrows">
+                        <button type="button" data-delta="0.5" aria-label="分度值增加 0.5"></button>
+                        <button type="button" data-delta="-0.5" aria-label="分度值减少 0.5"></button>
                       </div>
-                      <span aria-hidden="true">分</span>
                     </div>
                   </div>
                 </div>
@@ -248,10 +245,10 @@
                 </div>
                 <div class="grading-section">
                   <div class="panel-title online-rules-title">
-                    <h2><span class="tool-icon icon-pencil" aria-hidden="true"></span>评分规则</h2>
+                    <h2>评分规则</h2>
                     <div class="rule-tools">
                       <button class="sm outline" type="button" id="btnRpaRubricToggle" aria-expanded="false" aria-controls="onlineRubric" hidden>展开规则</button>
-                      <button class="sm yellow" type="button" id="btnRpaDraft">修改评分规则</button>
+                      <button class="sm emphasis" type="button" id="btnRpaDraft">修改评分规则</button>
                     </div>
                   </div>
                   <div id="onlineBubbleRules" hidden></div>
@@ -263,10 +260,9 @@
 
               <div class="grading-section rpa-setup">
                 <div class="panel-title">
-                  <h2><span class="tool-icon icon-crop" aria-hidden="true"></span>区域选择</h2>
+                  <h2>页面定位</h2>
                   <div class="rule-tools">
                     <button class="sm outline" id="btnAutoRegions" type="button" title="用当前视觉模型定位网阅窗口内的区域">自动识别区域</button>
-                    <button class="sm yellow" id="btnRpaOptions" type="button">批量设置</button>
                   </div>
                 </div>
                 <div class="rule-actions">
@@ -288,7 +284,8 @@
 
               <div class="grading-section grading-actions">
                 <div class="panel-title">
-                  <h2><span class="tool-icon icon-bolt" aria-hidden="true"></span>开始阅卷</h2>
+                  <h2>执行阅卷</h2>
+                  <button class="sm outline" id="btnRpaOptions" type="button">批量设置</button>
                   <button id="btnRpaResult" class="sm outline" type="button" aria-controls="rpaResult" hidden>查看解析</button>
                   <label class="rpa-takeover" title="勾选后由 AI 判分并提交，取消勾选后遇到难辨作答会暂停复核">
                     <input class="sr-only" id="rpaAiTakeover" type="checkbox" disabled>
@@ -299,7 +296,7 @@
                 <p id="rpaState" role="status" hidden></p>
                 <button class="primary" id="btnDry" disabled>试运行（不提交）</button>
                 <button class="outline" id="btnRpaPause" type="button" hidden>暂停阅卷</button>
-                <button class="teal" id="btnRpaBatch" disabled>开始批量阅卷 · 已完成 0 份</button>
+                <button class="commit" id="btnRpaBatch" disabled>开始批量阅卷 · 已完成 0 份</button>
                 <button class="danger" id="btnRpaStop" hidden>停止阅卷</button>
                 <div class="rpa-job rpa-run-status" id="rpaJob" hidden>
                   <div class="rpa-job-heading"><span id="rpaJobTitle">批量进度</span><b id="rpaCount"></b></div>
@@ -507,7 +504,7 @@
     <p class="hint">本地编号和页码不足时，会将整页图片发给当前视觉模型。请核对建议后保存。</p>
     <div class="pair-cards-actions">
       <label for="pairCardsSize">每份卷页数</label><input id="pairCardsSize" type="number" min="2" step="1" value="2" disabled>
-      <button class="sm yellow" id="btnScanPairs" type="button" disabled>识别并配对</button>
+      <button class="sm emphasis" id="btnScanPairs" type="button" disabled>识别并配对</button>
       <label class="pair-slot-override"><input id="pairSlotOverride" type="checkbox">显示其他页位</label>
       <p id="pairCardsStatus" class="hint" role="status"></p>
     </div>
@@ -600,19 +597,19 @@
       <p id="materialImportStatus" role="status" hidden></p>
       <div class="dialog-foot">
         <button type="button" class="primary" id="submitMaterials">提交题干和答案</button>
-        <button type="button" class="yellow" id="draftMaterials">提交并生成评分规则</button>
+        <button type="button" class="emphasis" id="draftMaterials">提交并生成评分规则</button>
       </div>
     </div>
     <p id="imageStatus" role="alert" hidden></p>
   </div>
 </dialog>
 <dialog class="dialog" id="materialCheck">
-  <div class="dialog-title"><h2>请核对小题数、满分及步长</h2></div>
+  <div class="dialog-title"><h2>请核对小题数、满分及分度值</h2></div>
   <form method="dialog" class="dialog-body">
     <div class="field"><label for="checkCount">小题数</label><input id="checkCount" type="number" min="1" max="100" required></div>
     <div class="field"><label for="checkFull">满分</label><input id="checkFull" type="number" min="0.01" max="1000" step="any" required></div>
-    <div class="field"><label for="checkStep">步长</label><input id="checkStep" type="number" min="0.01" step="any" required></div>
-    <div class="dialog-foot"><button type="submit" value="cancel" formnovalidate>取消</button><button type="submit" class="yellow" value="ok">确认并生成</button></div>
+    <div class="field"><label for="checkStep">分度值</label><input id="checkStep" type="number" min="0.01" step="any" required></div>
+    <div class="dialog-foot"><button type="submit" value="cancel" formnovalidate>取消</button><button type="submit" class="emphasis" value="ok">确认并生成</button></div>
   </form>
 </dialog>
 <dialog class="dialog rubric-chat-dialog" id="rubricChatDialog">

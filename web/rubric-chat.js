@@ -73,7 +73,7 @@ window.addEventListener('message', (event) => {
       document.querySelector('.chat-input-label').textContent = '输入原题和选项，或粘贴教师答案';
     }
     byId('chatTopic').textContent =
-      `${context.mode} · ${context.grade} ${context.subject} · ${context.question_type} · ${context.sub_count} 小题 · 满分 ${context.full_score} 分 · 步长 ${context.step} 分`;
+      `${context.mode} · ${context.grade} ${context.subject} · ${context.question_type} · ${context.sub_count} 小题 · 满分 ${context.full_score} 分 · 分度值 ${context.step}`;
     appendMessage('assistant', keyMode() ? '可以把教师答案发给我整理，也可以提供完整原题和选项让我拟答。核对后，点「填入标准答案」。' : context.reference || context.prompt
       ? '我已读取当前题目信息。可以按现有资料起草，也可以先告诉我各小题的分值和给分要求。'
       : '我已读取当前题目设置。请发一下题干或参考答案，以及每个小题或得分点各值几分。也可以发已有规则，我们一起改。');

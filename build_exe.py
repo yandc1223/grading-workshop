@@ -20,28 +20,29 @@ def make_icon(path: Path) -> None:
     size = 256
     tile = Image.new("RGBA", (size, size))
     paint = ImageDraw.Draw(tile)
-    top, bottom = (224, 47, 105), (157, 20, 74)
+    top, bottom = (37, 83, 189), (20, 39, 64)
     for y in range(size):
         color = tuple(round(a + (b - a) * y / (size - 1)) for a, b in zip(top, bottom))
         paint.line((0, y, size - 1, y), fill=(*color, 255))
     mask = Image.new("L", tile.size)
     ImageDraw.Draw(mask).rounded_rectangle((6, 6, 249, 249), radius=57, fill=255)
     tile.putalpha(mask)
-    paint.arc((8, 8, 247, 247), 193, 256, fill="#f76696", width=4)
+    paint.arc((8, 8, 247, 247), 193, 256, fill="#7aafff", width=4)
 
     back = Image.new("RGBA", tile.size)
-    ImageDraw.Draw(back).rounded_rectangle((85, 64, 200, 205), radius=15, fill="#ffd24e")
+    ImageDraw.Draw(back).rounded_rectangle((85, 64, 200, 205), radius=15, fill="#91c5ff")
     tile.alpha_composite(back.rotate(-11, Image.Resampling.BICUBIC, center=(137, 135)))
 
     paper = Image.new("RGBA", tile.size)
     paint = ImageDraw.Draw(paper)
-    paint.rounded_rectangle((53, 45, 178, 199), radius=15, fill="#fff7ef")
-    paint.rounded_rectangle((75, 70, 130, 81), radius=5, fill="#eab5c5")
-    paint.rounded_rectangle((75, 88, 112, 98), radius=5, fill="#f0c8d0")
+    paint.rounded_rectangle((53, 45, 178, 199), radius=15, fill="#f7faff")
+    paint.rounded_rectangle((75, 70, 130, 81), radius=5, fill="#a5bbdf")
+    paint.rounded_rectangle((75, 88, 112, 98), radius=5, fill="#c4d4ee")
     check = [(81, 130), (106, 155), (152, 109)]
-    paint.line(check, width=17, fill="#b51e51", joint="curve")
+    check_color = "#2553bd"
+    paint.line(check, width=17, fill=check_color, joint="curve")
     for x, y in check:
-        paint.ellipse((x - 8, y - 8, x + 8, y + 8), fill="#b51e51")
+        paint.ellipse((x - 8, y - 8, x + 8, y + 8), fill=check_color)
     tile.alpha_composite(paper.rotate(9, Image.Resampling.BICUBIC, center=(115, 125)))
 
     sizes = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)

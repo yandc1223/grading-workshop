@@ -659,9 +659,9 @@ function drawOverlay() {
   const W = c.width, H = c.height;
   function answerBox(x, y, w, h) {
     ctx.save();
-    ctx.fillStyle = 'rgba(225,80,151,.14)';
+    ctx.fillStyle = 'rgba(37,83,189,.14)';
     ctx.fillRect(x, y, w, h);
-    ctx.strokeStyle = '#df5097';
+    ctx.strokeStyle = '#2553bd';
     ctx.lineWidth = 1;
     ctx.setLineDash([6, 4]);
     ctx.strokeRect(x, y, w, h);
@@ -1864,7 +1864,7 @@ function readOnlineQuestion() {
     return null;
   }
   if (question.step > question.full_score) {
-    toast('计分步长不能超过满分');
+    toast('分度值不能超过满分');
     return null;
   }
   question.extra = '';
@@ -2321,7 +2321,7 @@ function renderRpaControls() {
   if (reviewing) pause.setAttribute('form', 'rpaReview');
   else pause.removeAttribute('form');
   setText(pause, waitingDuplicate ? '等待新答题卡' : pausing ? '正在暂停…' : canResume ? '继续阅卷' : '暂停阅卷');
-  pause.classList.toggle('yellow', canResume);
+  pause.classList.toggle('emphasis', canResume);
   $('#btnRpaBatch').disabled = locked || !rpa.token || !submitReady;
   $('#btnRpaStop').hidden = !running;
   $('#btnRpaStop').disabled = rpa.commandPending;
