@@ -95,7 +95,7 @@ def upsert_row(path: Path, row: dict) -> list[dict]:
     rows.sort(key=lambda item: item["date"])
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=FIELDS)
+        writer = csv.DictWriter(fh, fieldnames=FIELDS, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
     return rows
@@ -108,7 +108,7 @@ def write_badge(path: Path, message: str, label: str = "downloads") -> None:
         "message": message,
         "color": "blue",
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 
 
 def _fmt(value: int) -> str:
@@ -191,7 +191,7 @@ def write_chart(path: Path, rows: list[dict], title: str = "Release downloads") 
     )
     out.append("</svg>")
 
-    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    path.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
     return True
 
 
