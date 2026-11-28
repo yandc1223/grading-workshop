@@ -1,0 +1,22 @@
+# 运行依赖（Python 3.11+，Windows x64）
+# 版本下限按 2.1.7 实测环境记录，未锁定精确版本以便跨机器安装
+fastapi>=0.110
+uvicorn>=0.27
+python-multipart>=0.0.9
+pydantic>=2.5
+httpx>=0.27
+
+# 图像 / 文档处理
+PyMuPDF>=1.24
+opencv-python>=4.9
+numpy>=1.26
+pillow>=10.0
+openpyxl>=3.1
+
+# Windows 桌面窗口与自动化（RPA 依赖）
+psutil>=5.9
+pywin32>=306
+PyAutoGUI>=0.9.54
+
+# 打包（仅构建 exe 时需要）
+pyinstaller>=6.0

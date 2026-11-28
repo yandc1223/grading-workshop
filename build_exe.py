@@ -1,0 +1,129 @@
+"""构建单个 exe。用法：python build_exe.py
+
+生成 web/favicon.ico → 调 PyInstaller 打 onefile → 输出到 dist/阅卷工坊.exe。
+自绘图标，不借用任何第三方软件素材。
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+from app.config import APP_CREDIT, APP_VERSION
+
+ROOT = Path(__file__).resolve().parent
+
+
+def make_icon(path: Path) -> None:
+    from PIL import Image, ImageDraw
+
+    size = 256
+    tile = Image.new("RGBA", (size, size))
+    paint = ImageDraw.Draw(tile)
+    top, bottom = (224, 47, 105), (157, 20, 74)
+    for y in range(size):
+        color = tuple(round(a + (b - a) * y / (size - 1)) for a, b in zip(top, bottom))
+        paint.line((0, y, size - 1, y), fill=(*color, 255))
+    mask = Image.new("L", tile.size)
+    ImageDraw.Draw(mask).rounded_rectangle((6, 6, 249, 249), radius=57, fill=255)
+    tile.putalpha(mask)
+    paint.arc((8, 8, 247, 247), 193, 256, fill="#f76696", width=4)
+
+    back = Image.new("RGBA", tile.size)
+    ImageDraw.Draw(back).rounded_rectangle((85, 64, 200, 205), radius=15, fill="#ffd24e")
+    tile.alpha_composite(back.rotate(-11, Image.Resampling.BICUBIC, center=(137, 135)))
+
+    paper = Image.new("RGBA", tile.size)
+    paint = ImageDraw.Draw(paper)
+    paint.rounded_rectangle((53, 45, 178, 199), radius=15, fill="#fff7ef")
+    paint.rounded_rectangle((75, 70, 130, 81), radius=5, fill="#eab5c5")
+    paint.rounded_rectangle((75, 88, 112, 98), radius=5, fill="#f0c8d0")
+    check = [(81, 130), (106, 155), (152, 109)]
+    paint.line(check, width=17, fill="#b51e51", joint="curve")
+    for x, y in check:
+        paint.ellipse((x - 8, y - 8, x + 8, y + 8), fill="#b51e51")
+    tile.alpha_composite(paper.rotate(9, Image.Resampling.BICUBIC, center=(115, 125)))
+
+    sizes = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
+    tile.save(path, format="ICO", sizes=[(s, s) for s in sizes])
+    print("icon ->", path)
+
+
+def write_version_info(path: Path) -> None:
+    from PyInstaller.utils.win32.versioninfo import (
+        FixedFileInfo, StringFileInfo, StringStruct, StringTable, VarFileInfo, VarStruct, VSVersionInfo,
+    )
+
+    version = tuple(int(piece) for piece in APP_VERSION.split(".")) + (0,)
+    fields = {
+        "FileDescription": "阅卷工坊",
+        "ProductName": "阅卷工坊",
+        "FileVersion": APP_VERSION,
+        "ProductVersion": APP_VERSION,
+        "LegalCopyright": APP_CREDIT,
+        "OriginalFilename": "阅卷工坊.exe",
+    }
+    info = VSVersionInfo(
+        ffi=FixedFileInfo(filevers=version, prodvers=version),
+        kids=[
+            StringFileInfo([StringTable("080404b0", [StringStruct(key, value) for key, value in fields.items()])]),
+            VarFileInfo([VarStruct("Translation", [0x0804, 1200])]),
+        ],
+    )
+    path.write_text(str(info), encoding="utf-8")
+
+
+def build() -> None:
+    import PyInstaller.__main__ as pyi
+
+    icon = ROOT / "web/favicon.ico"
+    make_icon(icon)
+    framework = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319"
+    detector = ROOT / "build/ScoreButtons.exe"
+    detector.parent.mkdir(exist_ok=True)
+    version_info = detector.parent / "version_info.txt"
+    write_version_info(version_info)
+    subprocess.run([str(framework / "csc.exe"), "/nologo", "/optimize+", f"/out:{detector}",
+                    *[f"/r:{framework / 'WPF' / lib}" for lib in
+                      ("WindowsBase.dll", "UIAutomationTypes.dll", "UIAutomationClient.dll")],
+                    str(ROOT / "app/ScoreButtons.cs")], check=True)
+
+    args = [
+        str(ROOT / "desktop.py"),
+        "--noconfirm",
+        "--onefile",
+        "--windowed",
+        "--clean",
+        f"--name=阅卷工坊",
+        f"--icon={icon}",
+        f"--version-file={version_info}",
+        f"--add-data={ROOT / 'web'};web",
+        f"--add-data={ROOT / 'app/card_ocr.ps1'};app",
+        f"--add-binary={detector};.",
+        "--hidden-import=multipart",
+        "--hidden-import=python_multipart",
+        "--hidden-import=email.mime.multipart",
+        "--hidden-import=uvicorn.lifespan.on",
+        "--hidden-import=uvicorn.lifespan.off",
+        "--hidden-import=uvicorn.protocols.http.h11_impl",
+        "--hidden-import=uvicorn.protocols.http.httptools_impl",
+        "--hidden-import=uvicorn.protocols.websockets.wsproto_impl",
+        "--hidden-import=uvicorn.protocols.websockets.websockets_impl",
+        "--hidden-import=uvicorn.workers",
+        "--collect-submodules=pyautogui",
+        "--collect-all=pymupdf",
+        "--exclude-module=opencv-python",
+        "--exclude-module=pandas",
+        "--exclude-module=matplotlib",
+        "--exclude-module=scipy",
+        "--exclude-module=tkinter",
+        f"--distpath={ROOT / 'dist'}",
+        f"--workpath={ROOT / 'build'}",
+        f"--specpath={ROOT / 'build'}",
+    ]
+    print("PyInstaller args ready")
+    pyi.run(args)
+
+
+if __name__ == "__main__":
+    build()

@@ -1,0 +1,708 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>阅卷工坊</title>
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-view="rpa">
+<div class="app">
+
+  <header>
+    <div class="model-tools">
+      <button class="sm" id="btnSettings">模型设置</button>
+      <span class="pill warn" id="modelPill" role="status" aria-label="正在检测模型连接">
+        <span class="model-name">模型</span><span class="model-connection">检测中</span>
+      </span>
+    </div>
+    <nav class="tabs" aria-label="阅卷模式">
+      <button class="tab active" data-view="rpa" aria-current="page">网阅模式</button>
+      <button class="tab" data-view="local">本地阅卷</button>
+      <button class="tab" data-view="report">统计报告</button>
+    </nav>
+  </header>
+
+  <main>
+    <aside id="projectSidebar" hidden>
+      <div class="side-head">
+        <span id="projectListHeading">考试项目</span>
+        <button class="sm ghost" id="btnDeleteProject" aria-label="删除考试" title="删除选中的考试" disabled>删除</button>
+        <button class="sm ghost" id="btnNewProject">＋ 新建</button>
+      </div>
+      <div class="side-body" id="projectList"></div>
+
+      <div class="side-head" style="border-top:1px solid var(--line)">
+        <span>题目列表</span>
+        <button class="sm ghost" id="btnDeleteQuestion" aria-label="删除题目" title="删除选中的题目" disabled>删除</button>
+        <button class="sm ghost" id="btnAddQuestion">+ 添加</button>
+      </div>
+      <div class="side-body" id="questionList"></div>
+
+      <div class="side-foot">
+        <button class="sm" id="btnUpload">导入答题卡</button>
+        <div class="hint" id="paperInfo" style="margin:8px 0 0"></div>
+      </div>
+    </aside>
+
+    <section class="workspace">
+      <div class="view" id="view-local">
+        <div class="canvas-area">
+          <div class="paper-heading">
+            <div><h1 id="examTitle">本地阅卷</h1><p id="examMeta">导入答题卡后，在预览中框选作答区域</p></div>
+            <div class="local-paper-actions">
+              <button class="sm outline" id="btnPairCards" type="button" disabled>答题卡分组</button>
+              <button class="sm yellow" id="btnDetectCard" type="button" disabled>自动识别答题区域</button>
+            </div>
+          </div>
+          <div class="canvas-tools">
+            <button class="sm" id="btnPrev" aria-label="上一页">‹</button>
+            <span id="pageLabel">第 0 / 0 页</span>
+            <button class="sm" id="btnNext" aria-label="下一页">›</button>
+            <span class="tools-divider"></span>
+            <button class="sm" id="btnZoomOut" aria-label="缩小">−</button>
+            <button class="sm" id="btnZoomFit">适合整页</button>
+            <button class="sm" id="btnZoomIn" aria-label="放大">＋</button>
+            <span id="regionHint"></span>
+          </div>
+          <div class="canvas-scroll" id="paperViewport">
+            <div class="page-stage" id="pageStage" hidden>
+              <img id="pageImg" alt="答题卡预览" draggable="false">
+              <canvas id="pageCanvas" aria-label="拖拽框选答题区域"></canvas>
+            </div>
+            <div class="empty" id="pageEmpty">
+              <div class="empty-content">
+                <div class="paper-symbol" aria-hidden="true"><i></i></div>
+                <h2>导入学生答题卡</h2>
+                <p>导入一份合并后的 PDF，或选择存放答题卡的照片文件夹。</p>
+                <button class="primary" id="btnEmptyImport">＋ 创建本地阅卷</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="inspector grading-panel">
+          <div class="body">
+            <div class="panel-title"><h2><span class="tool-icon icon-paper" aria-hidden="true"></span>题目设置</h2></div>
+            <div class="question-fields">
+              <div class="field"><label for="f-grade">年级</label><select id="f-grade"></select></div>
+              <div class="field"><label for="f-subject">科目</label><select id="f-subject" data-choice="subject"></select></div>
+              <div class="field"><label for="f-type">题型</label><select id="f-type" data-choice="type"></select></div>
+              <div class="field"><label for="f-sub">小题数</label>
+                <div class="score-stepper">
+                  <input id="f-sub" type="number" min="1" step="1">
+                  <div class="score-arrows">
+                    <button type="button" data-delta="1" aria-label="小题数增加 1"></button>
+                    <button type="button" data-delta="-1" aria-label="小题数减少 1"></button>
+                  </div>
+                </div>
+              </div>
+              <div class="field"><label for="f-full">满分</label>
+                <div class="score-stepper">
+                  <input id="f-full" type="number" min="0.01" step="any" data-score-format>
+                  <div class="score-arrows">
+                    <button type="button" data-delta="0.5" aria-label="满分增加 0.5 分"></button>
+                    <button type="button" data-delta="-0.5" aria-label="满分减少 0.5 分"></button>
+                  </div>
+                </div>
+              </div>
+              <div class="field"><label for="f-step">步长</label>
+                <div class="number-with-unit">
+                  <div class="score-stepper">
+                    <input id="f-step" type="number" min="0.01" step="any" aria-label="步长（分）">
+                    <div class="score-arrows">
+                      <button type="button" data-delta="0.5" aria-label="步长增加 0.5 分"></button>
+                      <button type="button" data-delta="-0.5" aria-label="步长减少 0.5 分"></button>
+                    </div>
+                  </div>
+                  <span aria-hidden="true">分</span>
+                </div>
+              </div>
+            </div>
+            <div id="localBubbleOptions" hidden></div>
+            <div class="online-material-actions local-material-actions">
+            <details class="details-block" id="advancedQuestion">
+              <summary>题干和参考答案</summary>
+              <div class="row">
+                <div class="field"><label for="f-index">题号</label><input id="f-index" type="number" min="1" step="1"></div>
+                <div class="field"><label for="f-title">题目标题</label><input id="f-title"></div>
+              </div>
+              <div class="field"><label for="f-prompt">题干</label><textarea id="f-prompt" placeholder="粘贴原题题干"></textarea></div>
+              <div class="field"><label for="f-ref">参考答案</label><textarea id="f-ref"></textarea></div>
+            </details>
+              <button class="image-rule-entry" type="button" id="localImageRules">截图导入</button>
+            </div>
+
+            <section class="grading-section" aria-labelledby="rulesTitle">
+              <div class="panel-title">
+                <h2 id="rulesTitle"><span class="tool-icon icon-pencil" aria-hidden="true"></span>评分规则</h2>
+                <div class="rule-tools">
+                  <button class="sm" id="btnExtra" aria-expanded="false" aria-controls="extraField">＋ 规则补充</button>
+                  <button class="sm yellow" id="btnDraft">起草评分规则</button>
+                </div>
+              </div>
+              <div id="localBubbleRules" hidden></div>
+              <div id="localTextRules">
+              <div class="field rules-field">
+                <textarea id="f-rubric" aria-label="评分规则" placeholder="点「起草评分规则」，把参考答案和给分要求告诉助手。"></textarea>
+              </div>
+              <div id="extraField" hidden><div class="field"><label for="f-extra">补充规则（优先级最高）</label><textarea id="f-extra"></textarea></div><div class="field"><label for="f-anchors">锚点样本</label><textarea id="f-anchors" placeholder="每行一条：分数 | 答案原文"></textarea></div></div>
+              </div>
+            </section>
+
+            <section class="grading-section" aria-labelledby="regionTitle">
+              <div class="panel-title"><h2 id="regionTitle"><span class="tool-icon icon-crop" aria-hidden="true"></span>区域选择</h2></div>
+              <label class="rpa-check"><input id="localAutoLayout" type="checkbox"> 逐份定位作答区并识别考生信息</label>
+              <p class="hint" id="localAutoLayoutHint" hidden>会将整页照片发给所选视觉模型读取考生信息。</p>
+              <div class="rule-actions">
+                <button class="outline" id="btnRegion" aria-pressed="false">框选答案区域</button>
+                <button class="sm" id="btnClearRegion" disabled>清除</button>
+              </div>
+            </section>
+            <section class="grading-section grading-actions" aria-labelledby="gradingTitle">
+              <div class="panel-title">
+                <h2 id="gradingTitle"><span class="tool-icon icon-bolt" aria-hidden="true"></span>开始阅卷</h2>
+                <label class="rpa-check"><input id="localDoublePass" type="checkbox">启用双评</label>
+              </div>
+              <button class="primary" id="btnTrial">试运行当前页</button>
+              <button class="teal" id="btnGrade">开始批量自动阅卷</button>
+              <button class="danger" id="btnCancel" hidden>停止批量阅卷</button>
+            </section>
+          </div>
+        </div>
+      </div>
+
+      <div class="view active" id="view-rpa">
+        <div class="rpa-wrap">
+          <div class="rpa-panel">
+            <h1 class="sr-only">网阅工作台</h1>
+            <div class="rpa-main">
+              <form id="rpaReview" class="rpa-review" hidden>
+                <p id="rpaReviewMessage" role="alert"></p>
+                <div id="rpaReviewParts" hidden></div>
+                <div class="rpa-review-actions">
+                  <label for="rpaReviewScore">确认得分</label>
+                  <input id="rpaReviewScore" type="number" min="0" step="any" required>
+                </div>
+              </form>
+              <form id="rpaQuestionForm" class="rpa-setup">
+                <div class="panel-title rpa-question-title">
+                  <h2><span class="tool-icon icon-paper" aria-hidden="true"></span>题目设置</h2>
+                  <select class="rpa-speed" id="rpaSpeed" aria-label="阅卷速度" title="切换速度后请重新试运行" disabled>
+                    <option value="fast">快速（选择题、填空题）</option>
+                    <option value="standard" selected>标准（分析题）</option>
+                  </select>
+                  <div class="rpa-compact-actions">
+                    <button class="sm" type="button" id="btnRpaSave" aria-expanded="false" aria-controls="questionMenu">切换题目 ▾</button>
+                    <button class="sm yellow" type="button" id="btnRpaNew">＋ 新题目</button>
+                    <div id="questionMenu" hidden></div>
+                  </div>
+                </div>
+                <div class="question-fields">
+                  <div class="field"><label for="onlineGrade">年级</label><select id="onlineGrade"></select></div>
+                  <div class="field"><label for="onlineSubject">科目</label><select id="onlineSubject" data-choice="subject" required></select></div>
+                  <div class="field"><label for="onlineType">题型</label><select id="onlineType" data-choice="type" required></select></div>
+                  <div class="field"><label for="onlineSub">小题数</label>
+                    <div class="score-stepper">
+                      <input id="onlineSub" type="number" min="1" max="100" step="1" required>
+                      <div class="score-arrows">
+                        <button type="button" data-delta="1" aria-label="小题数增加 1"></button>
+                        <button type="button" data-delta="-1" aria-label="小题数减少 1"></button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="field"><label for="onlineFull">满分</label>
+                    <div class="score-stepper">
+                      <input id="onlineFull" type="number" min="0.01" max="1000" step="any" required data-score-format>
+                      <div class="score-arrows">
+                        <button type="button" data-delta="0.5" aria-label="满分增加 0.5 分"></button>
+                        <button type="button" data-delta="-0.5" aria-label="满分减少 0.5 分"></button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="field"><label for="onlineStep">步长</label>
+                    <div class="number-with-unit">
+                      <div class="score-stepper">
+                        <input id="onlineStep" type="number" min="0.01" max="1000" step="any" required aria-label="步长（分）">
+                        <div class="score-arrows">
+                          <button type="button" data-delta="0.5" aria-label="步长增加 0.5 分"></button>
+                          <button type="button" data-delta="-0.5" aria-label="步长减少 0.5 分"></button>
+                        </div>
+                      </div>
+                      <span aria-hidden="true">分</span>
+                    </div>
+                  </div>
+                </div>
+                <details class="details-block" id="onlineBubbleDetails" hidden>
+                  <summary>填涂设置</summary>
+                  <div id="onlineBubbleOptions"></div>
+                </details>
+                <div class="online-material-actions">
+                  <details class="details-block" id="onlineMaterials">
+                    <summary>题干和参考答案</summary>
+                    <div class="field"><label for="onlinePrompt">题干</label><textarea id="onlinePrompt" maxlength="20000"></textarea></div>
+                    <div class="field"><label for="onlineReference">参考答案</label><textarea id="onlineReference" maxlength="20000"></textarea></div>
+                  </details>
+                  <button class="image-rule-entry" type="button" id="onlineImageRules">截图导入</button>
+                </div>
+                <div class="grading-section">
+                  <div class="panel-title online-rules-title">
+                    <h2><span class="tool-icon icon-pencil" aria-hidden="true"></span>评分规则</h2>
+                    <div class="rule-tools">
+                      <button class="sm outline" type="button" id="btnRpaRubricToggle" aria-expanded="false" aria-controls="onlineRubric" hidden>展开规则</button>
+                      <button class="sm yellow" type="button" id="btnRpaDraft">修改评分规则</button>
+                    </div>
+                  </div>
+                  <div id="onlineBubbleRules" hidden></div>
+                  <div id="onlineTextRules">
+                  <div class="field rules-field"><textarea id="onlineRubric" rows="6" aria-label="网阅评分规则" maxlength="30000" placeholder="点「修改评分规则」，把参考答案和给分要求告诉助手。"></textarea></div>
+                  </div>
+                </div>
+              </form>
+
+              <div class="grading-section rpa-setup">
+                <div class="panel-title">
+                  <h2><span class="tool-icon icon-crop" aria-hidden="true"></span>区域选择</h2>
+                  <div class="rule-tools">
+                    <button class="sm outline" id="btnAutoRegions" type="button" title="用当前视觉模型定位网阅窗口内的区域">自动识别区域</button>
+                    <button class="sm yellow" id="btnRpaOptions" type="button">批量设置</button>
+                  </div>
+                </div>
+                <div class="rule-actions">
+                  <button class="outline" id="btnShot">直接框选答案区域、得分框、提交框</button>
+                  <button class="sm" id="btnClearRpa" hidden>清除标记</button>
+                </div>
+                <div class="kv" id="rpaTarget" hidden><span>目标窗口</span><b id="rpaWin">—</b></div>
+                <div class="rpa-mark-row" id="rpaMarkRow" hidden>
+                  <div id="rpaMarks" role="status">
+                    <strong id="rpaMarkStatus"></strong>
+                    <span class="rpa-mark-badge" id="rpaMarkAnswer"><span class="rpa-mark-name"></span><span class="rpa-mark-state"></span></span>
+                    <span class="rpa-mark-badge" id="rpaMarkScore"><span class="rpa-mark-name"></span><span class="rpa-mark-state"></span></span>
+                    <span class="rpa-mark-badge" id="rpaMarkSubmit"><span class="rpa-mark-name"></span><span class="rpa-mark-state"></span></span>
+                    <span class="rpa-mark-badge" id="rpaMarkIdentity"><span class="rpa-mark-name"></span><span class="rpa-mark-state"></span></span>
+                  </div>
+                  <button type="button" id="btnAdjustRpa" class="sm outline">调整区域</button>
+                </div>
+              </div>
+
+              <div class="grading-section grading-actions">
+                <div class="panel-title">
+                  <h2><span class="tool-icon icon-bolt" aria-hidden="true"></span>开始阅卷</h2>
+                  <button id="btnRpaResult" class="sm outline" type="button" aria-controls="rpaResult" hidden>查看解析</button>
+                  <label class="rpa-takeover" title="勾选后由 AI 判分并提交，取消勾选后遇到难辨作答会暂停复核">
+                    <input class="sr-only" id="rpaAiTakeover" type="checkbox" disabled>
+                    <span class="rpa-takeover-track" aria-hidden="true"></span>
+                    <span>AI 完全接管</span>
+                  </label>
+                </div>
+                <p id="rpaState" role="status" hidden></p>
+                <button class="primary" id="btnDry" disabled>试运行（不提交）</button>
+                <button class="outline" id="btnRpaPause" type="button" hidden>暂停阅卷</button>
+                <button class="teal" id="btnRpaBatch" disabled>开始批量阅卷 · 已完成 0 份</button>
+                <button class="danger" id="btnRpaStop" hidden>停止阅卷</button>
+                <div class="rpa-job rpa-run-status" id="rpaJob" hidden>
+                  <div class="rpa-job-heading"><span id="rpaJobTitle">批量进度</span><b id="rpaCount"></b></div>
+                  <div id="rpaJobMessage" role="status"></div>
+                  <div class="rpa-progress" id="rpaProgress" role="progressbar" aria-label="批量已确认份数" aria-valuemin="0" hidden><i class="rpa-progress-fill" id="rpaProgressFill"></i></div>
+                  <div class="hint" id="rpaJobDetail"></div>
+                  <button type="button" class="sm outline" id="btnRpaBack" hidden>返回题目设置</button>
+                </div>
+              </div>
+
+              <section id="rpaResult" class="rpa-result" aria-label="解析详情" hidden>
+                <div class="rpa-result-header">
+                  <div class="rpa-score-line"><strong class="score-big" id="rpaScore" data-result="score"></strong><span id="rpaFull" data-result="full"></span></div>
+                  <div class="rpa-recognition-nav" role="group" aria-label="回看识别结果" hidden>
+                    <button data-direction="-1" type="button">上一份</button>
+                    <label class="rpa-recognition-position">
+                      <input type="number" min="1" step="1" aria-label="当前份号">
+                      <span class="rpa-recognition-count"></span>
+                    </label>
+                    <button data-direction="1" type="button">下一份</button>
+                  </div>
+                  <button class="sm" id="btnRpaResultClose" type="button" aria-label="收起解析">收起</button>
+                  <p class="hint rpa-result-note" id="rpaResultNote" data-result="note"></p>
+                </div>
+                <div class="rpa-result-scroll" id="rpaResultScroll" tabindex="0" aria-label="逐题解析">
+                  <div id="rpaTranscript" data-result="transcript"></div>
+                  <div id="rpaComment" data-result="comment"></div>
+                  <ol class="bubble-result" id="rpaBubbleResult" data-result="parts" hidden></ol>
+                </div>
+              </section>
+            </div>
+
+          </div>
+        </div>
+      </div>
+
+      <div class="view" id="view-report">
+        <nav class="tabs report-tabs" aria-label="统计来源">
+          <button type="button" class="tab active" data-report-source="online" aria-pressed="true">网阅统计</button>
+          <button type="button" class="tab" data-report-source="local" aria-pressed="false">本地统计</button>
+        </nav>
+        <div class="report-local" id="localReport" hidden>
+          <div class="canvas-area report-sheet">
+            <h1 id="localReportTitle">班级成绩</h1>
+            <div class="stat-grid">
+              <div class="stat"><div class="v" id="stCount">0</div><div class="k">已批份数</div></div>
+              <div class="stat"><div class="v" id="stAvg">—</div><div class="k">班级均分</div></div>
+              <div class="stat"><div class="v" id="stMax">—</div><div class="k">最高分</div></div>
+              <div class="stat"><div class="v" id="stReview">0</div><div class="k">待复核</div></div>
+            </div>
+
+            <div class="report-actions">
+              <button class="sm primary" id="btnExportPdf">导出批改留痕 PDF</button>
+              <button class="sm" id="btnExportXlsx">导出成绩统计 Excel</button>
+              <button class="sm" id="btnRefresh">刷新数据</button>
+              <button class="sm" id="btnRetryFailed" hidden>只补批异常项</button>
+              <div class="spacer" style="flex:1"></div>
+              <span class="hint" style="margin:0">可复核评分和考生信息</span>
+            </div>
+
+            <p class="hint" id="localScoreNote" hidden>— 表示该小题暂无可用得分记录。</p>
+            <div class="report-table-scroll">
+              <table id="resultTable">
+                <thead>
+                  <tr><th>姓名</th><th>准考证号</th><th class="num">总分</th><th>各题得分</th><th class="num">排名</th><th>状态</th></tr>
+                </thead>
+                <tbody><tr><td colspan="6" class="table-empty">选择考试项目后，在这里查看批阅成绩。</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="inspector">
+            <div class="tabs2"><h2 id="localResultTitle">逐份结果</h2></div>
+            <div class="body" id="resultCards"><div class="hint">批阅完成后在此查看每份卷子的给分建议。</div></div>
+          </div>
+        </div>
+
+        <section class="canvas-area report-sheet online-report" id="onlineReport" aria-label="网阅统计">
+          <div class="report-actions">
+            <label for="onlineReportBatch">阅卷批次</label>
+            <select id="onlineReportBatch" disabled></select>
+            <button class="sm" id="btnRefreshOnlineReport" type="button">刷新</button>
+            <button class="sm outline" id="btnOnlineRecognition" type="button" hidden>回看识别结果</button>
+          </div>
+          <p class="hint" id="onlineReportStatus" role="status">进行一轮批量网阅后，就可以在这里查看逐份得分。</p>
+          <div id="onlineReportData" hidden>
+            <div class="stat-grid">
+              <div class="stat"><div class="v" id="onlineReportCount">0</div><div class="k">已确认</div></div>
+              <div class="stat"><div class="v" id="onlineReportAvg">—</div><div class="k">平均分</div></div>
+              <div class="stat"><div class="v" id="onlineReportMax">—</div><div class="k">最高分</div></div>
+              <div class="stat"><div class="v" id="onlineReportMin">—</div><div class="k">最低分</div></div>
+            </div>
+            <p class="hint" id="onlineReportNote">汇总按已确认换卷的批量答卷计算，试运行卷单列。</p>
+            <details class="online-subquestions" id="onlineSubquestions" open hidden>
+              <summary>小题统计</summary>
+              <p class="hint" id="onlineSubquestionCoverage"></p>
+              <div class="report-table-scroll" id="onlineSubquestionTable">
+                <table aria-label="小题统计">
+                  <thead><tr>
+                    <th scope="col">小题</th><th scope="col" class="num">满分</th>
+                    <th scope="col" class="num">平均分</th><th scope="col" class="num">得分率</th>
+                    <th scope="col" class="num">零分份数</th>
+                  </tr></thead>
+                  <tbody id="onlineSubquestionRows"></tbody>
+                </table>
+              </div>
+            </details>
+            <div class="report-table-scroll">
+              <table id="onlineReportTable">
+                <thead><tr><th scope="col">答卷</th><th scope="col" class="num">得分</th><th scope="col" class="num">置信度</th><th scope="col">状态</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+            <div class="report-pages" id="onlineReportPages" hidden>
+              <button class="sm" id="btnOnlineReportPrev" type="button">上一页</button>
+              <span id="onlineReportPage"></span>
+              <button class="sm" id="btnOnlineReportNext" type="button">下一页</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+    </section>
+  </main>
+
+  <div class="statusbar">
+    <span id="statusText">就绪</span>
+    <span class="pill" id="jobPill" hidden><i class="dot"></i><span></span></span>
+    <div class="spacer"></div>
+    <div class="progress" style="width:180px"><i id="progressBar"></i></div>
+    <span id="progressText">0 / 0</span>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status"></div>
+<template id="bubbleOptionsTemplate">
+  <div class="bubble-settings">
+    <div class="bubble-row bubble-layout">
+      <label class="field"><span>选择题选项数</span><input type="number" min="2" max="8" step="1" required data-bubble="option_count"></label>
+      <label class="field"><span>填涂样式</span><select data-bubble="style"><option value="brackets">方括号型</option><option value="closed">封闭型</option></select></label>
+      <label class="field"><span>排列方向</span><select data-bubble="layout"><option value="horizontal">选项横排</option><option value="vertical">选项竖排</option></select></label>
+    </div>
+    <div class="bubble-row bubble-policy">
+      <label class="field"><span>每组题数</span><input type="number" min="1" max="100" step="1" required data-bubble="group_size"></label>
+      <label class="field"><span>多选题打分</span><select data-bubble="policy">
+        <option value="fixed_1">错/多选 0 分，少选得 1 分</option>
+        <option value="fixed_2" selected>错/多选 0 分，少选得 2 分</option>
+        <option value="fixed_3">错/多选 0 分，少选得 3 分</option>
+        <option value="fixed_4">错/多选 0 分，少选得 4 分</option>
+        <option value="fixed_5">错/多选 0 分，少选得 5 分</option>
+        <option value="zero">错/多/少选得 0 分</option>
+      </select></label>
+    </div>
+  </div>
+</template>
+
+<template id="bubbleRulesTemplate">
+  <div class="field bubble-key">
+    <textarea aria-label="标准答案" data-bubble="answer_key" maxlength="2000" spellcheck="false" placeholder="可填 A, B, AB, CD，也可粘贴表格：一行题号，下一行填对应答案。"></textarea>
+  </div>
+  <label class="field bubble-weights"><span>每小题分值（可选）</span>
+    <input data-bubble="weights" maxlength="2000" placeholder="例如 1, 1, 2, 2；留空时平分满分">
+  </label>
+  <p class="hint">多选连写，例如 AB。</p>
+</template>
+
+
+<dialog class="dialog" id="onlineRecognitionDialog" aria-labelledby="onlineRecognitionTitle">
+  <div class="dialog-title">
+    <h2 id="onlineRecognitionTitle">识别结果</h2>
+    <button class="dialog-close" type="button" aria-label="关闭">×</button>
+  </div>
+</dialog>
+
+<dialog class="dialog" id="deleteDialog" aria-labelledby="deleteTitle" aria-describedby="deleteDescription">
+  <div class="dialog-title"><h2 id="deleteTitle"></h2></div>
+  <div class="dialog-body">
+    <p id="deleteDescription"></p>
+    <div class="dialog-foot"><button id="cancelDelete" autofocus>取消</button><button class="danger" id="confirmDelete">确认删除</button></div>
+  </div>
+</dialog>
+
+<dialog class="dialog" id="cardLayoutDialog" aria-labelledby="cardLayoutTitle">
+  <form id="cardLayoutForm">
+    <div class="dialog-title"><h2 id="cardLayoutTitle">自动识别答题卡</h2><button class="dialog-close" id="btnCardClose" type="button" aria-label="关闭">×</button></div>
+    <div class="dialog-body">
+      <p id="cardLayoutHelp">先识别当前这份答题卡。启用后会把每份答题卡的整页图片发给所选视觉模型，包括姓名和准考证号。</p>
+      <p class="hint" id="cardLayoutStatus" role="status"></p>
+      <div id="cardLayoutReview" hidden>
+        <p class="hint">勾选要使用的作答区，确认印刷题号、题型、小题数和满分，再为各题填写评分规则。</p>
+        <figure id="cardLayoutPreview" class="card-layout-preview" hidden>
+          <img class="card-layout-photo" id="cardLayoutPhoto" alt="样卷与自动定位区域">
+          <i id="cardLayoutBox" aria-hidden="true"></i>
+        </figure>
+        <div id="cardLayoutRows"></div>
+      </div>
+      <div class="dialog-foot"><button type="button" id="btnCardScan" class="primary">识别当前样卷</button><button type="submit" id="btnCardApply" class="primary" hidden>应用并启用逐份识别</button></div>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="dialog" id="pairCardsDialog" aria-labelledby="pairCardsTitle">
+  <div class="dialog-title"><h2 id="pairCardsTitle">答题卡分组</h2><button class="dialog-close" id="btnClosePairCards" type="button" aria-label="关闭">×</button></div>
+  <div class="dialog-body">
+    <p class="hint">本地编号和页码不足时，会将整页图片发给当前视觉模型。请核对建议后保存。</p>
+    <div class="pair-cards-actions">
+      <label for="pairCardsSize">每份卷页数</label><input id="pairCardsSize" type="number" min="2" step="1" value="2" disabled>
+      <button class="sm yellow" id="btnScanPairs" type="button" disabled>识别并配对</button>
+      <label class="pair-slot-override"><input id="pairSlotOverride" type="checkbox">显示其他页位</label>
+      <p id="pairCardsStatus" class="hint" role="status"></p>
+    </div>
+    <div id="pairCardsRows"></div>
+    <div id="pairCardsPreview" class="pair-cards-preview" hidden></div>
+    <div class="dialog-foot">
+      <p class="hint" id="pairCardsRemaining" role="status"></p>
+      <button class="primary" id="btnApplyPairCards" type="button" disabled>确认归类</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="dialog" id="pairPageDialog" aria-labelledby="pairPageTitle">
+  <div class="dialog-title">
+    <h2 id="pairPageTitle">核对答题卡原页</h2>
+    <div class="pair-page-actions">
+      <button id="btnPairPageZoom" class="sm" type="button">实际尺寸</button>
+      <button id="btnClosePairPage" class="dialog-close" type="button" aria-label="关闭原页">×</button>
+    </div>
+  </div>
+  <div id="pairPageScroll"></div>
+</dialog>
+
+<template id="pairPagePaneTemplate">
+  <figure>
+    <figcaption></figcaption>
+    <div class="pair-page-pane" tabindex="0">
+      <p role="status"></p><img alt="" hidden>
+    </div>
+  </figure>
+</template>
+
+<template id="pairPagePreviewTemplate">
+  <figure><figcaption></figcaption><button class="pair-card-enlarge" type="button"><img loading="lazy" alt=""></button></figure>
+</template>
+
+<template id="pairPageFieldTemplate">
+  <label class="field"><span class="pair-slot"></span><span class="pair-page-choice"><select></select></span><span class="hint"></span></label>
+</template>
+
+<template id="pairCardsRowTemplate">
+  <fieldset class="pair-card-row">
+    <legend></legend>
+    <div class="pair-card-fields">
+      <button class="sm pair-card-view" type="button">核对原页</button>
+    </div>
+    <p class="pair-card-evidence" hidden></p>
+    <label class="pair-card-check" hidden><input type="checkbox"><span>已核对这组原页</span></label>
+  </fieldset>
+</template>
+
+<dialog class="dialog" id="projectDialog">
+  <form id="projectForm">
+    <div class="dialog-title"><h2 id="projectDialogTitle">创建本地阅卷</h2><button class="dialog-close" id="btnCloseProject" type="button" aria-label="关闭">×</button></div>
+    <div class="dialog-body">
+      <div class="field"><label for="newName">考试名称</label><input id="newName" required maxlength="100" placeholder="请输入考试名称" autofocus></div>
+      <div class="row">
+        <div class="field"><label for="newGrade">年级</label><select id="newGrade"></select></div>
+        <div class="field"><label for="newSubject">科目</label><select id="newSubject" data-choice="subject" required></select></div>
+        <div class="field"><label for="newPps">每份卷页数</label><input id="newPps" type="number" value="1" min="1" step="1" required></div>
+      </div>
+      <div class="import-options">
+        <input id="newPdf" type="file" accept=".pdf,application/pdf" hidden>
+        <input id="newPhotos" type="file" webkitdirectory multiple hidden>
+        <button class="sm" id="btnPickPdf" type="button">选择合并的 PDF</button>
+        <button class="sm" id="btnPickPhotos" type="button">选择照片文件夹</button>
+      </div>
+      <div class="import-summary" id="importSummary">照片按文件名顺序导入，支持 JPG、PNG、WebP。</div>
+      <div class="dialog-foot"><button type="button" id="btnCancelProject">取消</button><button class="primary" id="btnCreateProject" type="submit">创建考试</button></div>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="dialog" id="imageRulesDialog" aria-labelledby="imageRulesTitle">
+  <div class="dialog-title"><h2 id="imageRulesTitle">截图导入</h2><button type="button" class="dialog-close" id="imageClose" aria-label="关闭">×</button></div>
+  <div class="dialog-body">
+    <section class="material-card" data-role="prompt" aria-label="题干" tabindex="0">
+      <div class="material-title"><strong>题干</strong><span class="material-state" role="status"></span></div>
+      <div class="material-thumbs"></div>
+      <div class="material-tools"><button type="button" data-action="shot">截图</button><button type="button" data-action="file">选图片</button></div>
+      <input type="file" accept="image/*" multiple hidden>
+    </section>
+    <section class="material-card" data-role="answer" aria-label="答案" tabindex="0">
+      <div class="material-title"><strong>答案</strong><span class="material-state" role="status"></span></div>
+      <div class="material-thumbs"></div>
+      <div class="material-tools"><button type="button" data-action="shot">截图</button><button type="button" data-action="file">选图片</button></div>
+      <input type="file" accept="image/*" multiple hidden>
+    </section>
+    <div class="material-footer">
+      <p id="materialImportStatus" role="status" hidden></p>
+      <div class="dialog-foot">
+        <button type="button" class="primary" id="submitMaterials">提交题干和答案</button>
+        <button type="button" class="yellow" id="draftMaterials">提交并生成评分规则</button>
+      </div>
+    </div>
+    <p id="imageStatus" role="alert" hidden></p>
+  </div>
+</dialog>
+<dialog class="dialog" id="materialCheck">
+  <div class="dialog-title"><h2>请核对小题数、满分及步长</h2></div>
+  <form method="dialog" class="dialog-body">
+    <div class="field"><label for="checkCount">小题数</label><input id="checkCount" type="number" min="1" max="100" required></div>
+    <div class="field"><label for="checkFull">满分</label><input id="checkFull" type="number" min="0.01" max="1000" step="any" required></div>
+    <div class="field"><label for="checkStep">步长</label><input id="checkStep" type="number" min="0.01" step="any" required></div>
+    <div class="dialog-foot"><button type="submit" value="cancel" formnovalidate>取消</button><button type="submit" class="yellow" value="ok">确认并生成</button></div>
+  </form>
+</dialog>
+<dialog class="dialog rubric-chat-dialog" id="rubricChatDialog">
+  <iframe id="rubricChatFrame" title="评分规则助手"></iframe>
+</dialog>
+
+<dialog class="dialog" id="rpaOptionsDialog">
+  <form id="rpaOptionsForm">
+    <div class="dialog-title"><h2>批量设置</h2><button class="dialog-close" id="btnRpaOptionsClose" type="button" aria-label="关闭">×</button></div>
+    <div class="dialog-body">
+      <fieldset class="score-output">
+        <legend>分数输出模式</legend>
+        <label class="rpa-check"><input type="radio" name="rpaScoreMode" value="total" checked>输总分</label>
+        <label class="rpa-check"><input type="radio" name="rpaScoreMode" value="parts">输小题分</label>
+      </fieldset>
+      <div class="field rpa-option-field">
+        <label for="rpaOutputMethod">分数输出方式</label>
+        <select id="rpaOutputMethod"><option value="field">填分框</option><option value="buttons">打分按钮</option></select>
+      </div>
+      <div class="field rpa-option-field">
+        <label for="rpaKey">提交分数方式</label>
+        <select id="rpaKey">
+          <option value="auto">网阅系统自动提交</option>
+          <option value="enter">回车键</option>
+          <option value="double_enter">两次回车</option>
+          <option value="">提交按钮</option>
+          <option value="button_enter">提交按钮＋回车</option>
+        </select>
+      </div>
+      <div class="divider"></div>
+      <div class="panel-title"><h2>批量参数</h2></div>
+      <label class="rpa-check"><input type="checkbox" id="rpaLimitEnabled">限制份数</label>
+      <div class="row rpa-option-field">
+        <div class="field"><label for="rpaLimit">批改上限</label><input type="number" min="1" step="1" id="rpaLimit" required disabled></div>
+        <div class="field"><label for="rpaWait">提交后等待（秒）</label><input type="number" min="0" max="30" step="1" id="rpaWait" required></div>
+      </div>
+      <label class="rpa-check"><input type="checkbox" id="rpaDouble">启用双评</label>
+      <div class="dialog-foot"><button type="button" id="btnRpaOptionsCancel">取消</button><button class="primary" type="submit">保存设置</button></div>
+    </div>
+  </form>
+</dialog>
+
+<dialog class="dialog" id="trialDialog">
+  <div class="dialog-title"><h2>试运行结果</h2><button class="dialog-close" id="btnCloseTrial" aria-label="关闭">×</button></div>
+  <div class="dialog-body" id="trialResult" aria-live="polite"></div>
+</dialog>
+
+<dialog class="dialog" id="subscoreDialog" aria-labelledby="subscoreTitle">
+  <div class="dialog-title"><h2 id="subscoreTitle">补录小题分</h2><button type="button" class="dialog-close" id="btnCloseSubscores" aria-label="关闭">×</button></div>
+  <form class="dialog-body" id="subscoreForm">
+    <p id="subscoreTotal"></p>
+    <div id="subscoreFields" class="subscore-fields"></div>
+    <p class="hint" id="subscoreStatus" role="status"></p>
+    <div class="dialog-foot"><button type="submit" class="primary" id="btnSaveSubscores">保存小题分</button></div>
+  </form>
+</dialog>
+
+<div class="modal-mask" id="settingsModal">
+  <form class="modal" id="settingsForm" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <h3 id="settingsTitle">模型设置</h3>
+    <div class="row">
+      <div class="field"><label for="s-profile">切换模型</label><select id="s-profile"></select></div>
+      <div class="field"><label for="s-profile-name">配置名称</label><input id="s-profile-name" placeholder="留空时使用模型名" maxlength="60"></div>
+    </div>
+    <div class="field"><label for="s-base">接口地址（OpenAI 兼容）</label><input id="s-base" placeholder="http://127.0.0.1:11434/v1"></div>
+    <div class="row">
+      <div class="field"><label for="s-model">模型名</label><input id="s-model" list="s-models" placeholder="qwen3-vl:8b"><datalist id="s-models"></datalist></div>
+      <div class="field"><label for="s-key">API Key</label><input id="s-key" type="password" placeholder="本地填 local 即可"></div>
+    </div>
+    <div class="row">
+      <div class="field"><label for="s-conc">并发数</label><input id="s-conc" type="number" min="1" max="8" value="2"></div>
+      <div class="field"><label for="s-timeout">超时（秒）</label><input id="s-timeout" type="number" min="1" value="180"></div>
+    </div>
+    <div class="row">
+      <div class="field"><label for="s-dpi">渲染精度 DPI</label><input id="s-dpi" type="number" min="1" value="200"></div>
+      <div class="field"><label for="s-maxtok">输出上限（tokens）</label><input id="s-maxtok" type="number" min="1" value="4096"></div>
+    </div>
+    <div style="display:flex;gap:8px;margin-top:4px">
+      <button type="button" class="sm" id="btnTestModel">测试连接</button>
+      <span class="hint" id="modelTestResult" role="status" style="margin:6px 0 0"></span>
+    </div>
+    <div class="hint" style="margin-top:10px">Ollama 的兼容地址是 <code>http://127.0.0.1:11434/v1</code>；vLLM 一般是 <code>http://127.0.0.1:8000/v1</code>。接口地址留空即进入离线模拟模式，可先试界面。</div>
+    <div class="foot">
+      <button type="button" id="btnCloseSettings">取消</button>
+      <button type="submit" class="primary" id="btnSaveSettings">保存并使用</button>
+    </div>
+  </form>
+</div>
+
+<script src="image-rules.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

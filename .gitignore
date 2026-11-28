@@ -1,0 +1,29 @@
+# ---- 运行期数据（含学生姓名、作答图片、本地模型密钥，绝不入库）----
+data/
+*.sqlite3
+settings.json
+
+# ---- 构建产物 ----
+dist/
+build/
+*.spec
+*.exe
+*.log
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+grader-venv/
+.pytest_cache/
+.mypy_cache/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.lnk
+~$*

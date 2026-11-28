@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>阅卷工坊 · 评分规则助手</title>
+  <link rel="icon" href="favicon.ico" sizes="any">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="rubric-chat.css">
+  <script src="rubric-chat.js" defer></script>
+</head>
+<body class="rubric-chat">
+  <header class="chat-head">
+    <div><h1>评分规则助手</h1><p id="chatTopic">正在读取题目信息…</p></div>
+    <button class="sm" id="chatClose" type="button">关闭</button>
+  </header>
+  <section id="chatMessages" class="chat-messages" aria-live="polite" aria-label="对话消息"></section>
+  <form id="chatForm" class="chat-form">
+    <div class="chat-quick">
+      <button class="sm" type="button" id="chatDraft" disabled>按现有资料起草</button>
+      <button class="sm" type="button" id="chatReview" disabled>检查当前规则</button>
+    </div>
+    <label for="chatInput" class="chat-input-label">补充题干、参考答案或修改要求</label>
+    <textarea id="chatInput" maxlength="5000" placeholder="输入消息，Enter 发送，Shift + Enter 换行" disabled></textarea>
+    <div class="chat-footer">
+      <span id="chatStatus" role="status">对话使用阅卷工坊当前配置的模型。</span>
+      <button class="primary" type="submit" id="chatSend" disabled>发送</button>
+    </div>
+  </form>
+</body>
+</html>
+
