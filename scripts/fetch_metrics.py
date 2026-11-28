@@ -115,18 +115,21 @@ def _fmt(value: int) -> str:
     return f"{value:,}"
 
 
-def write_chart(path: Path, rows: list[dict], title: str = "Release downloads") -> bool:
+def write_chart(path: Path, rows: list[dict], title: str = "下载量趋势") -> bool:
     series = [(r["date"], int(r.get("total_downloads") or 0)) for r in rows]
-    if len(series) < 2:
+    if not series:
         return False
 
+    single = len(series) == 1
     width, height = 680, 240
     pad_l, pad_r, pad_t, pad_b = 60, 28, 34, 44
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
 
     peak = max(v for _, v in series)
-    peak = peak if peak > 0 else 1
+    if peak <= 0:
+        # 全部为 0 时给出 0..4 的刻度，避免出现 0/0/1/1/1 的重复轴标签
+        peak = 4
     last_index = len(series) - 1
     font = "ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif"
     grid = "#8b949e"
@@ -134,6 +137,8 @@ def write_chart(path: Path, rows: list[dict], title: str = "Release downloads") 
     accent = "#2f81f7"
 
     def px(i: int) -> float:
+        if single:
+            return pad_l + plot_w / 2
         return pad_l + plot_w * i / last_index
 
     def py(v: int) -> float:
@@ -159,13 +164,14 @@ def write_chart(path: Path, rows: list[dict], title: str = "Release downloads") 
         )
 
     points = " ".join(f"{px(i):.1f},{py(v):.1f}" for i, (_, v) in enumerate(series))
-    baseline = f"{px(0):.1f},{py(0):.1f}"
-    area = baseline + " " + points + f" {px(last_index):.1f},{py(0):.1f}"
-    out.append(f'<polygon points="{area}" fill="{accent}" fill-opacity="0.12"/>')
-    out.append(
-        f'<polyline points="{points}" fill="none" stroke="{accent}" stroke-width="2" '
-        'stroke-linejoin="round" stroke-linecap="round"/>'
-    )
+    if not single:
+        baseline = f"{px(0):.1f},{py(0):.1f}"
+        area = baseline + " " + points + f" {px(last_index):.1f},{py(0):.1f}"
+        out.append(f'<polygon points="{area}" fill="{accent}" fill-opacity="0.12"/>')
+        out.append(
+            f'<polyline points="{points}" fill="none" stroke="{accent}" stroke-width="2" '
+            'stroke-linejoin="round" stroke-linecap="round"/>'
+        )
 
     if len(series) <= 40:
         for i, (_, v) in enumerate(series):
