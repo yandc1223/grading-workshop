@@ -9,8 +9,9 @@ from tempfile import NamedTemporaryFile
 
 APP_VERSION = "2.1.7"
 APP_USER_MODEL_ID = "Yandongchen.GradingWorkshop"
-APP_CREDIT = "由严东晨设计，仅供学习交流"
-APP_WINDOW_TITLE = f"阅卷工坊 · {APP_CREDIT}"
+APP_CREDIT = "由严东晨设计，AGPL-3.0 开源"
+APP_PRODUCT_NAME = "阅卷工坊 · 全智能自动阅卷系统"
+APP_WINDOW_TITLE = APP_PRODUCT_NAME
 COMPACT_VIEWPORT = (432, 576)  # Web content size in logical pixels.
 COMPACT_WINDOW = (COMPACT_VIEWPORT[0] + 16, COMPACT_VIEWPORT[1] + 46)  # Launch estimate with window frame.
 
