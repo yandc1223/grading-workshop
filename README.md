@@ -2,6 +2,7 @@
 
 [![Build](https://github.com/wdxydc-lgtm/grading-workshop/actions/workflows/build-release.yml/badge.svg)](https://github.com/wdxydc-lgtm/grading-workshop/actions/workflows/build-release.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+[![Downloads](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/wdxydc-lgtm/grading-workshop/main/metrics/badge.json)](https://github.com/wdxydc-lgtm/grading-workshop/releases)
 
 > 面向中小学教师的本地优先全智能自动阅卷系统：导入答题卡 → 自动识别版式 → 用自然语言写评分规则 → 批量自动批改 → 导出留痕 PDF 与成绩 Excel。
 
@@ -10,6 +11,10 @@
 阅卷工坊把「一个可离线部署的多模态模型」包装成教师可直接操作的自动阅卷台：答题卡切页、版式识别、作答区域定位、评分规则生成、批量判分与成绩统计全流程自动完成，教师只需在关键环节确认。所有项目数据保存在程序同级的 `data/` 目录，不经过任何中转服务器；模型只通过标准 OpenAI 兼容接口（`/v1/chat/completions`）调用，可指向本机 Ollama、局域网推理服务或你信任的云端服务。
 
 ---
+
+## 下载趋势
+
+![下载趋势](metrics/downloads.svg)
 
 ## 界面预览
 
