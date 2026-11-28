@@ -1,0 +1,81 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: 构建 Windows 单文件
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 读取版本号
+        id: ver
+        shell: bash
+        run: |
+          VERSION=$(python -c "import re,pathlib; print(re.search(r'APP_VERSION = \"([^\"]+)\"', pathlib.Path('app/config.py').read_text(encoding='utf-8')).group(1))")
+          if [ -z "$VERSION" ]; then echo "无法从 app/config.py 读取 APP_VERSION"; exit 1; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "构建版本: $VERSION"
+
+      - name: 编译 C# 辅助程序与打包 exe
+        run: python build_exe.py
+
+      - name: 校验产物并生成校验值
+        shell: bash
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          if [ ! -f "dist/阅卷工坊.exe" ]; then
+            echo "构建失败：未找到 dist/阅卷工坊.exe"
+            exit 1
+          fi
+          mkdir -p release
+          cp "dist/阅卷工坊.exe" "release/阅卷工坊-${VERSION}.exe"
+          cd release
+          sha256sum "阅卷工坊-${VERSION}.exe" > SHA256SUMS.txt
+          echo "--- 产物 ---"
+          ls -lh
+          echo "--- 校验值 ---"
+          cat SHA256SUMS.txt
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: 阅卷工坊-windows-x64
+          path: release/*
+          retention-days: 30
+
+      - name: 发布到 Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "阅卷工坊 · 全智能自动阅卷系统 $TAG" \
+              --notes "由 GitHub Actions 从 tag \`$TAG\` 的源码自动构建。下载附件后请核对 SHA256SUMS.txt。"
+          fi
+          gh release upload "$TAG" release/* --clobber
+          echo "已上传至 https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
