@@ -1,10 +1,10 @@
-# 阅卷工坊 · 全智能自动阅卷系统
+# 阅卷工坊 · 全智能阅卷系统
 
 [![Build](https://github.com/yandc1223/grading-workshop/actions/workflows/build-release.yml/badge.svg)](https://github.com/yandc1223/grading-workshop/actions/workflows/build-release.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Downloads](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/yandc1223/grading-workshop/main/metrics/badge.json)](https://github.com/yandc1223/grading-workshop/releases)
 
-> 面向中小学教师的全智能自动阅卷系统，支持两种工作模式：**网阅模式**上传题干与答案即可自动生成题目信息、自动定位网页上的答案区与打分框、批量填分提交并实时回显识别结果，随时可暂停续批；**本地阅卷**上传答题卡后自动识别姓名与准考证号、按笔迹归类同一考生、逐份识别作答区域，最终导出留痕 PDF 与成绩 Excel。
+> 面向中小学教师的全智能阅卷系统，支持两种工作模式：**网阅模式**上传题干与答案即可自动生成题目信息、自动定位网页上的答案区与打分框、批量填分提交并实时回显识别结果，随时可暂停续批；**本地阅卷**上传答题卡后自动识别姓名与准考证号、按笔迹归类同一考生、逐份识别作答区域，最终导出留痕 PDF 与成绩 Excel。
 
 **当前版本：2.1.11** · 平台：Windows 10 / 11 (x64) · 许可证：AGPL-3.0 · 作者：严东晨
 
@@ -218,7 +218,7 @@ grading-workshop/
 
 ## 版权与署名
 
-「阅卷工坊 · 全智能自动阅卷系统」的源代码、界面设计、图标、文档及《简明使用说明》著作权均归 **严东晨** 所有，© 2026，保留署名权。
+「阅卷工坊 · 全智能阅卷系统」的源代码、界面设计、图标、文档及《简明使用说明》著作权均归 **严东晨** 所有，© 2026，保留署名权。
 
 依据 AGPL-3.0 第 4、5 条，任何复制、分发或通过网络提供服务的版本（含修改版）都必须：
 
