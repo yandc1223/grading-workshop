@@ -9,6 +9,7 @@ build/
 *.spec
 *.exe
 *.log
+.ci-dl/
 
 # ---- Python ----
 __pycache__/

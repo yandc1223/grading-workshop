@@ -16,10 +16,10 @@ jobs:
 
     steps:
       - name: 检出源码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: 配置 Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: "pip"
@@ -50,18 +50,18 @@ jobs:
             exit 1
           fi
           mkdir -p release
-          cp "dist/阅卷工坊.exe" "release/阅卷工坊-${VERSION}.exe"
+          cp "dist/阅卷工坊.exe" "release/GradingWorkshop-${VERSION}.exe"
           cd release
-          sha256sum "阅卷工坊-${VERSION}.exe" > SHA256SUMS.txt
+          sha256sum "GradingWorkshop-${VERSION}.exe" > SHA256SUMS.txt
           echo "--- 产物 ---"
           ls -lh
           echo "--- 校验值 ---"
           cat SHA256SUMS.txt
 
       - name: 上传构建产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
-          name: 阅卷工坊-windows-x64
+          name: grading-workshop-windows-x64
           path: release/*
           retention-days: 30
 

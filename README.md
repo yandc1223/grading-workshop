@@ -1,5 +1,8 @@
 # 阅卷工坊 · 全智能自动阅卷系统
 
+[![Build](https://github.com/wdxydc-lgtm/grading-workshop/actions/workflows/build-release.yml/badge.svg)](https://github.com/wdxydc-lgtm/grading-workshop/actions/workflows/build-release.yml)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+
 > 面向中小学教师的本地优先全智能自动阅卷系统：导入答题卡 → 自动识别版式 → 用自然语言写评分规则 → 批量自动批改 → 导出留痕 PDF 与成绩 Excel。
 
 **当前版本：2.1.7** · 平台：Windows 10 / 11 (x64) · 许可证：AGPL-3.0 · 作者：严东晨
@@ -37,9 +40,20 @@
 
 ## 快速开始
 
-> 本仓库**只提供源码，不附带预编译的可执行文件**。如需单文件版本，请按下方「打包 exe」自行构建。
+### 方式一：下载发布版（推荐给教师用户）
 
-### 方式一：从源码运行
+到 [Releases](../../releases) 下载 `GradingWorkshop-<版本号>.exe`，双击即可运行，无需安装 Python 或任何依赖。
+
+发布包由 GitHub Actions 从对应 tag 的源码自动构建，**未附带任何学生数据或模型密钥**。下载后建议核对完整性：
+
+```powershell
+# PowerShell：比对输出与 SHA256SUMS.txt 中的值
+Get-FileHash .\GradingWorkshop-2.1.7.exe -Algorithm SHA256
+```
+
+> 只从本仓库的 Releases 页面下载。其他渠道获取的同名文件无法保证未被篡改。
+
+### 方式二：从源码运行
 
 ```bash
 # 建议在虚拟环境中执行
@@ -59,7 +73,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8765
 # 打开 http://127.0.0.1:8765
 ```
 
-### 方式二：打包为单文件 exe
+### 方式三：自行打包为单文件 exe
 
 ```bash
 python build_exe.py
@@ -118,8 +132,22 @@ grading-workshop/
 ├── desktop.py            # 桌面入口：拉起本地服务 + 应用窗口
 ├── build_exe.py          # PyInstaller 单文件打包脚本
 ├── requirements.txt
-└── docs/                 # 界面截图
+├── docs/                 # 界面截图
+└── .github/workflows/
+    └── build-release.yml # 自动构建与发布流程
 ```
+
+---
+
+## 自动构建
+
+仓库配置了 GitHub Actions 流水线（`.github/workflows/build-release.yml`）：
+
+- **推送 `v*` 标签**时，自动在 `windows-latest` 上编译 C# 辅助程序、打包单文件 exe、生成 `SHA256SUMS.txt`，并作为附件发布到对应的 Release；
+- **手动触发**（Actions 页面 → Run workflow）只构建并上传 artifact，不发布 Release，用于验证改动；
+- 产物文件名统一使用 ASCII（`GradingWorkshop-<版本>.exe`），避免不同系统间的文件名编码差异。
+
+这套流程的价值在于**可验证性**：任何人都能确认 Release 中的 exe 确实由该 tag 的源码编译而来，而非他人二次打包。若你发现来源不明的「阅卷工坊」安装包，可用校验值比对识别。
 
 运行时生成（均不入库）：`data/`（项目、图片、`settings.json`、`boot.log`）、`dist/`、`build/`。
 
