@@ -6,6 +6,7 @@ import base64
 import hashlib
 import filecmp
 import json
+import os
 import re
 import shutil
 from contextlib import asynccontextmanager
@@ -19,17 +20,19 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 
-from . import bubble, card_layout, card_pairing, grading, local_scores, pdfops, report, store
+from . import bubble, card_layout, card_pairing, embedded_hub, grading, hub_flow, local_scores, pdfops, report, store
 from .card_alignment import CardAlignment, match_exam_page, template_page
 from .desktop_layout import router as desktop_router
 from .rpa_batch import router as rpa_router, stop_for_shutdown
 from .rubric_chat import router as rubric_chat_router
-from .config import APP_VERSION, APP_WINDOW_TITLE, WEB_DIR, load_settings, save_settings
+from .config import APP_VERSION, APP_WINDOW_TITLE, DATA_DIR, WEB_DIR, load_settings, save_settings
 from .llm import ModelClient
 from .schemas import ProjectMeta, Question, ResultItem
 
 LOCAL_ONLY = True
 _TASKS: set[asyncio.Task] = set()
+# 阅卷工坊自身服务地址；扫码成功后写回的 base_url 必须指向本进程。
+HOST_FOR_CLIENT = f"127.0.0.1:{os.environ.get('GRADER_PORT', '8765')}"
 
 
 @asynccontextmanager
@@ -42,6 +45,9 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="阅卷工坊", version=APP_VERSION, lifespan=lifespan)
+
+# 内嵌 WorkBuddy Hub：同进程托管，不额外占端口。失败只影响该功能，不影响阅卷。
+EMBEDDED = embedded_hub.mount(app, DATA_DIR / "hub")
 
 
 @app.exception_handler(store.ResultsReadError)
@@ -79,10 +85,89 @@ async def model_ping():
     return {**await client.ping(), "model": client.model, "mock": client.mock}
 
 
+# ---------------- 内嵌 Hub：扫码授权 ----------------
+
+@app.get("/api/hub/status")
+async def hub_status():
+    """内嵌网关是否可用；不可用时前端隐藏扫码入口并给出原因。"""
+    info = EMBEDDED.status()
+    if info["available"]:
+        try:
+            async with hub_flow.HubSession(EMBEDDED.app, EMBEDDED.admin_password()) as s:
+                info["vision_models"] = await s.vision_models()
+        except Exception as exc:
+            info["vision_models"] = []
+            info["probe_error"] = str(exc)
+    return info
+
+
+@app.post("/api/hub/oauth/start")
+async def hub_oauth_start():
+    """向用户展示官方授权二维码。"""
+    if not EMBEDDED.available:
+        raise HTTPException(503, EMBEDDED.error or "内嵌网关不可用")
+    try:
+        async with hub_flow.HubSession(EMBEDDED.app, EMBEDDED.admin_password()) as s:
+            data = await s.start_oauth()
+    except hub_flow.HubFlowError as exc:
+        raise HTTPException(502, str(exc))
+    _HUB_LOGIN["id"] = data.get("login_id")
+    return {"login_id": data.get("login_id"), "qr": data.get("qr"),
+            "expires_in": data.get("expires_in", 600)}
+
+
+_HUB_LOGIN: dict[str, Any] = {}
+
+
+@app.post("/api/hub/oauth/poll")
+async def hub_oauth_poll(payload: dict = Body(default={})):
+    """轮询授权结果；成功后自动建 Key 并写入模型设置。"""
+    if not EMBEDDED.available:
+        raise HTTPException(503, EMBEDDED.error or "内嵌网关不可用")
+    login_id = payload.get("login_id") or _HUB_LOGIN.get("id")
+    if not login_id:
+        raise HTTPException(400, "授权会话不存在，请重新获取二维码")
+    try:
+        async with hub_flow.HubSession(EMBEDDED.app, EMBEDDED.admin_password()) as s:
+            result = await s.poll_oauth(login_id)
+            if not result.get("done"):
+                return {"done": False}
+            models = await s.vision_models()
+            # 只把视觉模型列进 Key 白名单：阅卷必须能看图，避免用户选到纯文本模型。
+            key = await s.create_key("阅卷工坊", models or None)
+    except hub_flow.HubFlowError as exc:
+        raise HTTPException(502, str(exc))
+    base_url = f"http://{HOST_FOR_CLIENT}{embedded_hub.HUB_MOUNT}/v1"
+    settings = load_settings()
+    profile = {"base_url": base_url, "api_key": key,
+               "model": (models[0] if models else settings["model"].get("model"))}
+    saved = save_settings({"model": profile})
+    return {"done": True, "models": models, "key": key,
+            "base_url": base_url, "model": profile["model"], "settings": saved}
+
+
 @app.post("/api/model/ping")
 async def test_model_settings(payload: dict = Body(...)):
     return await ModelClient({name: payload[name] for name in ("base_url", "api_key", "model")
                               if name in payload}).ping()
+
+
+@app.get("/api/hub/usage")
+async def hub_usage():
+    """查看当前授权账号的余额与今日用量（给界面上的“额度”提示用）。"""
+    if not EMBEDDED.available:
+        return {"available": False, "error": EMBEDDED.error}
+    try:
+        async with hub_flow.HubSession(EMBEDDED.app, EMBEDDED.admin_password()) as s:
+            summary = await s._get("/api/summary")
+            accounts = await s._get("/api/accounts")
+    except Exception as exc:
+        return {"available": False, "error": str(exc)}
+    ready = [a for a in accounts if a.get("state") == "ready"]
+    return {"available": True,
+            "accounts": len(accounts), "ready": len(ready),
+            "balance_micro": summary.get("balance_micro"),
+            "last24h": summary.get("last24h")}
 
 
 @app.get("/api/projects")

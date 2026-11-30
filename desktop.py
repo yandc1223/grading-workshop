@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -137,6 +138,27 @@ def _show_error(message: str) -> None:
     ctypes.windll.user32.MessageBoxW(None, message, "阅卷工坊", 0x30)
 
 
+def _cleanup_stale_runtime() -> None:
+    """清理 onefile 上次异常退出留下的解压残留。
+
+    bootloader 在进入 Python 前就完成解压，所以这里只能清理「其它」残留，
+    为下一次启动腾出空间；当前这次运行用的是它自己建的那个目录。
+    """
+    with suppress(Exception):
+        meipass = getattr(sys, "_MEIPASS", "")
+        if not meipass:
+            return
+        parent = Path(meipass).parent
+        if parent.name != "rt" and parent.name != "Temp":
+            return
+        current = Path(meipass).name
+        for entry in parent.glob("_MEI*"):
+            if entry.name == current or not entry.is_dir():
+                continue
+            with suppress(Exception):
+                shutil.rmtree(entry, ignore_errors=True)
+
+
 def _run_window(browser: str, wake) -> None:
     from app.window_icon import apply_window_icon
 
@@ -175,6 +197,7 @@ def _run_window(browser: str, wake) -> None:
 
 
 def main() -> None:
+    _cleanup_stale_runtime()
     wake = win32event.CreateEvent(None, False, False, f"Local\\{APP_USER_MODEL_ID}.{APP_VERSION}.{PORT}")
     already_running = win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS
     server_thread = None

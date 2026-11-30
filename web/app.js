@@ -3092,6 +3092,7 @@ function bindModelSettings() {
     modal.classList.remove('show');
   };
   for (const id of ['#s-base', '#s-key']) $(id).addEventListener('input', clearModelTest);
+  bindScanAuth(clearModelTest);
   $('#btnTestModel').onclick = async () => {
     const revision = ++testRevision;
     detail.textContent = '测试中…';
@@ -3130,6 +3131,75 @@ function bindModelSettings() {
 }
 
 let modelProbeRevision = 0;
+
+/* 扫码接入 WorkBuddy：拉二维码 → 轮询授权 → 自动写入模型设置 */
+function bindScanAuth(clearModelTest) {
+  const modal = $('#scanModal'), qr = $('#scanQr'), status = $('#scanStatus');
+  const pick = $('#scanPick'), select = $('#scanModel'), confirm = $('#btnConfirmScan');
+  let timer = null, loginId = null, pending = null;
+
+  const stop = () => {
+    if (timer) { clearInterval(timer); timer = null; }
+    modal.classList.remove('show');
+    qr.style.display = 'none';
+    pick.style.display = 'none';
+    confirm.style.display = 'none';
+  };
+
+  async function poll() {
+    try {
+      const result = await api('/api/hub/oauth/poll', {method: 'POST', body: {login_id: loginId}});
+      if (!result.done) return;
+      clearInterval(timer); timer = null;
+      pending = result;
+      const models = result.models || [];
+      if (!models.length) {
+        status.textContent = '授权成功，但该账号没有支持图片的模型，无法用于阅卷。';
+        return;
+      }
+      status.textContent = '授权成功，请选择阅卷要用的模型。';
+      select.replaceChildren(...models.map(name => new Option(name)));
+      pick.style.display = '';
+      confirm.style.display = '';
+      confirm.onclick = () => {
+        const model = select.value;
+        $('#s-base').value = pending.base_url;
+        $('#s-key').value = pending.key;
+        $('#s-model').value = model;
+        clearModelTest();
+        stop();
+        toast('已接入 WorkBuddy，模型：' + model);
+      };
+    } catch (e) {
+      clearInterval(timer); timer = null;
+      status.textContent = '授权失败：' + e.message;
+    }
+  }
+
+  $('#btnScanAuth').onclick = async () => {
+    modal.classList.add('show');
+    qr.style.display = 'none';
+    pick.style.display = 'none';
+    confirm.style.display = 'none';
+    status.textContent = '正在获取二维码…';
+    try {
+      const probe = await api('/api/hub/status');
+      if (!probe.available) {
+        status.textContent = probe.error || '内嵌网关不可用';
+        return;
+      }
+      const data = await api('/api/hub/oauth/start', {method: 'POST', body: {}});
+      loginId = data.login_id;
+      qr.src = data.qr;
+      qr.style.display = '';
+      status.textContent = '请用 WorkBuddy 手机客户端扫码授权';
+      timer = setInterval(poll, 2500);
+    } catch (e) {
+      status.textContent = '获取二维码失败：' + e.message;
+    }
+  };
+  $('#btnCancelScan').onclick = stop;
+}
 
 async function refreshModelPill(quiet = false) {
   const revision = ++modelProbeRevision;

@@ -687,8 +687,9 @@
       <div class="field"><label for="s-dpi">渲染精度 DPI</label><input id="s-dpi" type="number" min="1" value="200"></div>
       <div class="field"><label for="s-maxtok">输出上限（tokens）</label><input id="s-maxtok" type="number" min="1" value="4096"></div>
     </div>
-    <div style="display:flex;gap:8px;margin-top:4px">
+    <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap">
       <button type="button" class="sm" id="btnTestModel">测试连接</button>
+      <button type="button" class="sm primary" id="btnScanAuth">扫码接入 WorkBuddy</button>
       <span class="hint" id="modelTestResult" role="status" style="margin:6px 0 0"></span>
     </div>
     <div class="hint" style="margin-top:10px">Ollama 的兼容地址是 <code>http://127.0.0.1:11434/v1</code>；vLLM 一般是 <code>http://127.0.0.1:8000/v1</code>。接口地址留空即进入离线模拟模式，可先试界面。</div>
@@ -697,6 +698,24 @@
       <button type="submit" class="primary" id="btnSaveSettings">保存并使用</button>
     </div>
   </form>
+</div>
+
+<div class="modal-mask" id="scanModal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="scanTitle" style="max-width:420px">
+    <h3 id="scanTitle">扫码接入 WorkBuddy</h3>
+    <p class="hint" style="margin:0 0 12px">用你的 WorkBuddy 账号扫码完成授权。授权后会自动创建密钥并写入模型设置，阅卷时消耗的是你自己账号的积分。</p>
+    <div id="scanBody" style="text-align:center">
+      <img id="scanQr" alt="授权二维码" style="width:220px;height:220px;display:none;margin:0 auto;border-radius:8px;background:#fff">
+      <p class="hint" id="scanStatus" role="status">正在获取二维码…</p>
+    </div>
+    <div id="scanPick" style="display:none">
+      <div class="field"><label for="scanModel">选择模型（只列出支持图片的）</label><select id="scanModel"></select></div>
+    </div>
+    <div class="foot">
+      <button type="button" id="btnCancelScan">取消</button>
+      <button type="button" class="primary" id="btnConfirmScan" style="display:none">使用该模型</button>
+    </div>
+  </div>
 </div>
 
 <script src="image-rules.js"></script>

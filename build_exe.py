@@ -14,6 +14,18 @@ from app.config import APP_CREDIT, APP_VERSION
 ROOT = Path(__file__).resolve().parent
 
 
+def _runtime_tmpdir() -> str:
+    """onefile 解压目录。
+
+    不能用 "."（会解压到 exe 所在目录，污染用户文件夹），也不能依赖 %TEMP%
+    （被其它残留占满时启动失败）。这里用用户本地应用数据目录下的专属子目录。
+    """
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+    target = base / "GradingWorkshop" / "rt"
+    target.mkdir(parents=True, exist_ok=True)
+    return str(target)
+
+
 def make_icon(path: Path) -> None:
     from PIL import Image, ImageDraw
 
@@ -98,12 +110,34 @@ def build() -> None:
         f"--name=阅卷工坊",
         f"--icon={icon}",
         f"--version-file={version_info}",
+        # onefile 启动时 bootloader 要先把自己解压到临时目录，这一步发生在
+        # Python 代码之前，所以清理逻辑不能放在 desktop.py 里。
+        # 默认会解压到 %TEMP%\_MEIxxxxx；若上次被强杀留下同名残留、或 TEMP
+        # 不可用，bootloader 直接报 "Could not create temporary directory"
+        # 并以 -1 静默退出（windowed 模式下用户只看到一个错误框）。
+        # 固定到用户专属目录，减少与其它 onefile 程序的冲突。
+        f"--runtime-tmpdir={_runtime_tmpdir()}",
         f"--add-data={ROOT / 'web'};web",
         f"--add-data={ROOT / 'app/card_ocr.ps1'};app",
+        # 内嵌 WorkBuddy Hub：Python 包与静态管理台一起打包
+        f"--add-data={ROOT / 'hub'};hub",
         f"--add-binary={detector};.",
         "--hidden-import=multipart",
         "--hidden-import=python_multipart",
         "--hidden-import=email.mime.multipart",
+        "--hidden-import=qrcode",
+        "--hidden-import=qrcode.image.pil",
+        "--hidden-import=hub.api",
+        "--hidden-import=hub.service",
+        "--hidden-import=hub.providers",
+        "--hidden-import=hub.store",
+        "--hidden-import=hub.security",
+        "--hidden-import=hub.streaming",
+        "--hidden-import=hub.protocols",
+        "--hidden-import=hub.concurrency",
+        "--hidden-import=hub.vendor.anthropic_adapter",
+        "--hidden-import=hub.vendor.responses_adapter",
+        "--collect-submodules=cryptography",
         "--hidden-import=uvicorn.lifespan.on",
         "--hidden-import=uvicorn.lifespan.off",
         "--hidden-import=uvicorn.protocols.http.h11_impl",
