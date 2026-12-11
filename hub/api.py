@@ -31,6 +31,18 @@ DEFAULT_BODY_LIMIT=2*1024*1024
 # than the admin API. Only these exact paths get the larger allowance.
 GATEWAY_PATHS={'/v1/chat/completions','/v1/responses','/v1/messages'}
 GATEWAY_BODY_LIMIT=32*1024*1024
+# == 2026-12-09 修复「批量阅卷大面积 413 Content Too Large」==
+#
+# 阅卷工坊把这个 Hub 挂在 /embedded 前缀下（见 app/embedded_hub.py 的 HUB_MOUNT），
+# 所以模型请求的真实 path 是 /embedded/v1/chat/completions，
+# 不匹配上面那组精确路径，落到 DEFAULT_BODY_LIMIT = 2 MB。
+# 而一张 200 DPI 的答题卡裁图 base64 后约 2.3 MB —— 刚好越线，
+# 于是每一份卷子都要先被 413 拒一次、再由客户端压缩重试。
+# 实测日志里 413 成片出现，批量阅卷因此明显变慢。
+#
+# 这里把带 /embedded 前缀的同一组路径也纳入网关额度。
+# 仍然保持「精确匹配」，不给任意子路径开口子。
+GATEWAY_PATHS |= {p and ('/embedded'+p) for p in tuple(GATEWAY_PATHS)}
 BODY_LIMITS={'/api/restore':64*1024*1024}
 
 

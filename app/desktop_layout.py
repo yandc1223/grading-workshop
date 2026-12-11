@@ -175,7 +175,7 @@ def desktop_result_space(request: Request, payload: ResultSpaceRequest):
         if payload.monitor_height is not None:
             target_height = min(work_bottom - work_top, round(payload.monitor_height * dpi / 96))
             if payload.avoid:
-                screen = (win32api.GetSystemMetrics(0), win32api.GetSystemMetrics(1))
+                screen = (win32api.GetSystemMetrics(78), win32api.GetSystemMetrics(79))  # 虚拟屏幕，与框选坐标一致
                 safe_bottom = _result_bottom(rect, work_bottom, payload.avoid, screen, dpi)
                 target_height = min(target_height, safe_bottom - top)
             if target_height != current_height:
@@ -184,7 +184,7 @@ def desktop_result_space(request: Request, payload: ResultSpaceRequest):
                               (left, y, right-left, target_height), payload.animate)
                 return {"heights": [current_height, gui.GetWindowRect(hwnd)[3] - gui.GetWindowRect(hwnd)[1]]}
         else:
-            screen = (win32api.GetSystemMetrics(0), win32api.GetSystemMetrics(1))
+            screen = (win32api.GetSystemMetrics(78), win32api.GetSystemMetrics(79))  # 虚拟屏幕，与框选坐标一致
             target_height = _result_bottom(rect, work_bottom, payload.avoid, screen, dpi) - top
         if target_height == current_height:
             return {"heights": None}

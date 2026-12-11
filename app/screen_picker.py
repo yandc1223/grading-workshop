@@ -148,19 +148,59 @@ class Picker:
         self.font = gui.CreateFontIndirect(font)
         style = con.WS_CHILD | con.WS_VISIBLE
         total = self.unit * len(self.toolbar)
-        x = (self.width - total) // 2
-        y = 12
+        # == 工具栏必须画在鼠标所在的那块显示器上 ==
+        #
+        # 实测（2026-12-07）：用户有两块屏，虚拟屏幕 6400x2549，
+        # 主屏 (0,0)-(2560,1440)。原来 x 是按整个虚拟屏幕居中算的
+        #     x = (custom 6400 - total) // 2 ≈ 2817
+        # 结果工具栏被画到了副屏最上方，用户在主屏上看不到「完成」按钮。
+        #
+        # 现在改为：取鼠标所在的显示器，在**那块显示器内**居中。
+        monitor_left, monitor_top, monitor_w = self._current_monitor()
+        # 覆盖窗口本身铺满整个虚拟屏幕，子控件坐标要减去窗口原点
+        win_left, win_top = self._window_origin()
+        x = (monitor_left - win_left) + max(0, (monitor_w - total) // 2)
+        y = (monitor_top - win_top) + 12
         for i, text in enumerate(self.toolbar, 1):
             button = gui.CreateWindow("BUTTON", text, style | con.BS_PUSHBUTTON,
                                       x + (i - 1) * self.unit, y, self.unit, self.row,
                                       self.hwnd, i, instance, None)
             gui.SendMessage(button, con.WM_SETFONT, self.font, 1)
             self.buttons.append(button)
+        label_w = max(total, 310)
         self.label = gui.CreateWindow("STATIC", "", style | con.SS_CENTER,
-                                      (self.width - max(total, 310)) // 2, y + self.row, max(total, 310), self.row,
+                                      (monitor_left - win_left) + max(0, (monitor_w - label_w) // 2),
+                                      y + self.row, label_w, self.row,
                                       self.hwnd, 100, instance, None)
         gui.SendMessage(self.label, con.WM_SETFONT, self.font, 1)
         self._hint()
+
+    def _window_origin(self) -> tuple[int, int]:
+        """覆盖窗口自身的左上角在系统坐标里的位置。"""
+        try:
+            left, top, _, _ = gui.GetWindowRect(self.hwnd)
+            return left, top
+        except Exception:
+            return 0, 0
+
+    def _current_monitor(self) -> tuple[int, int, int]:
+        """返回鼠标所在显示器的 (left, top, width)。
+
+        多显示器且缩放不同时，工具栏必须落在用户正在看的那块屏幕上，
+        否则会跑到另一块屏去（实测会导致「完成」按钮完全看不到）。
+        取不到时退回整个虚拟屏幕，行为与旧版一致。
+
+        注意：MonitorFromPoint / GetMonitorInfo 在 win32api 里，
+        win32gui 没有这两个函数（实测 AttributeError）。
+        """
+        try:
+            point = gui.GetCursorPos()
+            handle = win32api.MonitorFromPoint(point, con.MONITOR_DEFAULTTONEAREST)
+            info = win32api.GetMonitorInfo(handle)
+            left, top, right, _ = info["Monitor"]
+            return left, top, right - left
+        except Exception:
+            return 0, 0, self.width
 
     def _hint(self, error: str = "") -> None:
         if self.material:

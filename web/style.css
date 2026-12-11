@@ -131,6 +131,12 @@ button.ghost:hover { background: #eeeff1; }
 .row { display: flex; gap: 10px; }
 .row > .field { flex: 1; }
 .hint { font-size: 12px; color: var(--text-3); line-height: 1.75; margin: 6px 0 10px; overflow-wrap: anywhere; }
+/* 2026-12-11：空白卷等一次性提示。用暖色底让它显眼——
+   它承载「疑似没换卷，请你核对」这种需要人看一眼的信息，
+   不能被当成普通说明文字扫过去。 */
+.rpa-job-note { font-size: 12px; line-height: 1.7; margin: 8px 0 4px; padding: 7px 10px;
+  border-radius: 8px; overflow-wrap: anywhere;
+  color: #7a4b00; background: #fff6e0; border: 1px solid #f0d9a8; }
 .divider { height: 1px; background: var(--line); margin: 14px 0; }
 .kv { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; font-size: 13px; color: var(--text-2); }
 .kv b { font-weight: 500; color: var(--text); font-variant-numeric: tabular-nums; text-align: right; }
@@ -485,6 +491,9 @@ tr.review td { background: #f5f7fb; }
 #resultTable.subquestion-scores { table-layout: auto; }
 #resultTable.subquestion-scores :is(th, td) { white-space: nowrap; }
 #resultTable .subquestion-cell { min-width: 76px; }
+/* 2026-12-10：系统补全的小题分加提示色与星号，让用户一眼看出这不是模型给的分 */
+#resultTable .subquestion-cell.repaired { color: var(--warn, #b45309); }
+#resultTable .repaired-mark { margin-left: 1px; font-weight: 700; opacity: .8; }
 .local-score { color: var(--red); font-weight: 600; }
 .question-score { display: inline-block; white-space: nowrap; }
 .online-report { background: var(--panel); }
@@ -591,6 +600,15 @@ tr.review td { background: #f5f7fb; }
 .card-layout-preview { position: relative; width: min(270px, 100%); margin: 8px auto; }
 .card-layout-photo { width: 100%; display: block; }
 #cardLayoutBox { position: absolute; border: 2px dashed var(--brand); background: #698fc824; pointer-events: none; }
+/* 核对横幅：识别完成后提示「框选区域可能不准，请核对」 */
+.review-banner { margin: 10px 0; padding: 10px 12px; border-radius: 6px; font-size: 13px; line-height: 1.6; border: 1px solid; }
+.review-banner.warn { background: #fff8e1; border-color: #e6c34a; color: #7a5c00; }
+.review-banner.info { background: #eef5fc; border-color: #a9c7e8; color: #27547f; }
+.review-banner strong { font-size: 14px; }
+.review-banner-detail { margin-top: 4px; font-size: 12px; opacity: .85; }
+/* 需要核对的作答区：把「查看作答区」按钮做得更显眼 */
+.card-layout-row.needs-review { background: #fffdf5; }
+.card-layout-row.needs-review .card-preview-button { border-color: #e6c34a; background: #fff8e1; }
 @media (max-width: 520px) {
   .card-layout-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .card-layout-row > :first-child { grid-column: 1 / -1; }
@@ -614,6 +632,20 @@ tr.review td { background: #f5f7fb; }
 .local-material-actions .details-block { margin-top: 0; }
 .material-card { padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
 .material-card + .material-card { margin-top: 10px; }
+
+/* AI 拆分结果只读区：放在截图导入弹窗顶部，展示从完整试卷/答案拆出的本题内容 */
+.ai-split-view {
+  padding: 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--brand);
+  border-radius: 8px;
+  background: #eef3fb;
+}
+.ai-split-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+.ai-split-head strong { color: var(--brand); }
+.ai-split-view .field + .field { margin-top: 8px; }
+.ai-split-view textarea { width: 100%; resize: vertical; background: #fff; color: var(--ink); }
+.ai-split-view .hint { margin: 8px 0 0; }
 .material-title, .material-tools, .material-thumbs { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .material-title { justify-content: space-between; }
 .material-state { color: #196a46; font-weight: 650; }
@@ -766,8 +798,25 @@ button.is-loading::before { content: ""; display: inline-block; width: 11px; hei
 #btnRpaResult { margin-left: auto; }
 #btnRpaResult:not([hidden]) + .rpa-takeover { margin-left: 0; }
 
-body.rpa-monitor[data-view="rpa"] :is(.app > header, .statusbar, .rpa-setup, #rpaState) {
+/* == 2026-12-11 修正（验收者 vf-278 用真实浏览器实测指出）==
+ *
+ * 原来批阅中（monitor 模式）把 .rpa-setup 整个 display:none 掉。
+ * 但「换题暂停」的提示要求老师去改题干/答案/评分规则 ——
+ * 设置区被藏起来，老师根本找不到该改什么。
+ *
+ * 现在暂停中（body.rpa-paused）时把 .rpa-setup 放出来；
+ * 真正在批阅时仍然隐藏，保持界面干净。
+ */
+body.rpa-monitor[data-view="rpa"] :is(.app > header, .statusbar, #rpaState) {
   display: none;
+}
+body.rpa-monitor[data-view="rpa"]:not(.rpa-paused) .rpa-setup {
+  display: none;
+}
+/* 暂停中把设置区显示出来，让老师能按提示改题目 */
+body.rpa-monitor.rpa-paused .rpa-setup {
+  display: block;
+  margin-block: 6px;
 }
 .rpa-monitor #view-rpa .rpa-wrap { padding: 0; }
 .rpa-monitor #view-rpa .rpa-panel { border: 0; border-radius: 0; }

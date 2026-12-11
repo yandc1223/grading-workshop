@@ -11,4 +11,3 @@ PyMuPDF==1.28.2
 python-multipart==0.0.34
 pywin32==312
 uvicorn==0.55.0
-cryptography==50.0.2

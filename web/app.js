@@ -113,11 +113,25 @@ async function api(path, opts = {}) {
   const r = await fetch(path, init);
   if (!r.ok) {
     let msg = r.statusText;
+    let detailObj = null;
     try {
       const j = await r.json();
-      msg = Array.isArray(j.detail) ? j.detail.map((e) => e.msg.replace(/^Value error, /, '')).join('；') : j.detail || msg;
-    } catch (e) {}
-    throw new Error(msg);
+      // == 2026-12-09：detail 可能是对象（如 {needs_confirm, result_count}）==
+      // 原来一律当字符串用，对象会被转成 "[object Object]"，
+      // 前端就拿不到 needs_confirm 这类结构化信息。
+      // 现在保留对象本身，message 仍用可读文本。
+      if (Array.isArray(j.detail)) {
+        msg = j.detail.map((e) => e.msg.replace(/^Value error, /, '')).join('；');
+      } else if (j.detail && typeof j.detail === 'object') {
+        detailObj = j.detail;
+        msg = j.detail.message || j.detail.detail || JSON.stringify(j.detail);
+      } else if (j.detail) {
+        msg = j.detail;
+      }
+    } catch (e) { /* 非 JSON 响应，保留 statusText */ }
+    const err = new Error(msg);
+    if (detailObj) err.detail = detailObj;
+    throw err;
   }
   const ct = r.headers.get('content-type') || '';
   return ct.includes('application/json') ? r.json() : r.text();
@@ -194,8 +208,10 @@ function renderExam() {
 function saveProject(patch = {}, delay = 350) {
   if (!S.project) return;
   Object.assign(S.project, patch);
-  const { id, name, grade, subject, question_type, pages_per_student, auto_layout, questions } = S.project;
-  S.pendingSave = { id, body: structuredClone({ name, grade, subject, question_type, pages_per_student, auto_layout, questions }) };
+  const { id, name, grade, subject, question_type, pages_per_student, auto_layout,
+          identify_student, questions } = S.project;
+  S.pendingSave = { id, body: structuredClone({ name, grade, subject, question_type, pages_per_student,
+    auto_layout, identify_student, questions }) };
   clearTimeout(S.saveTimer);
   S.saveTimer = setTimeout(() => flushSave().catch((e) => toast('保存失败：' + e.message)), delay);
 }
@@ -253,6 +269,43 @@ function bindImport() {
   $('#newPhotos').onchange = (e) => updateSelection([...e.target.files]
     .filter((file) => /\.(jpe?g|png|webp)$/i.test(file.name))
     .sort((a, b) => sorter.compare(a.webkitRelativePath || a.name, b.webkitRelativePath || b.name)), false);
+  // == 2026-12-11 修复（验收者 vf-265 报）：新建项目对话框缺必填时毫无反馈 ==
+  //
+  // 现象：清空「考试名称」点「创建考试」，对话框不关、无 toast、无任何提示。
+  // 根因与答题卡那个 bug 同类：字段带 required，浏览器原生校验在 submit 之前
+  // 就拦下，下面 onsubmit 里的 `return toast('请输入考试名称和科目')` 永远执行不到。
+  //
+  // 实测（vf-265）：submit 次数 0、invalid 次数 1、全局 toast 为空、对话框仍打开。
+  //
+  // 这里补一个 invalid 监听，把第一个无效字段的名字用 toast 告诉用户。
+  // 用 toast 是因为这个对话框里没有专门的 status 提示行。
+  //
+  // == 2026-12-11 修复（验收者 vf-266/sol 指出）==
+  // invalid 事件对每个无效字段各触发一次，且**触发顺序是反的**（实测）。
+  // 原来每次弹 toast，多个字段缺失时会连弹、用户只看到最后一个。
+  // 改为：invalid 只记账，点完按钮后在下一帧统一取「表单里第一个无效字段」提示。
+  const projectForm = $('#projectForm');
+  let projectInvalidSeen = false;
+  projectForm.addEventListener('invalid', (event) => {
+    event.preventDefault();
+    projectInvalidSeen = true;
+  }, true);
+  document.addEventListener('click', (e) => {
+    if (!e.target?.closest?.('#btnCreateProject')) return;
+    projectInvalidSeen = false;
+    requestAnimationFrame(() => {
+      if (!projectInvalidSeen) return;
+      const first = projectForm.querySelector(':invalid');
+      if (!first) return;
+      let label = '';
+      if (first.id) {
+        label = document.querySelector(`label[for="${first.id}"]`)?.textContent?.trim() || '';
+      }
+      toast(`请填写「${label || '必填项'}」`);
+      first.focus?.();
+    });
+  }, true);
+
   $('#projectForm').onsubmit = async (event) => {
     event.preventDefault();
     if (busy) return;
@@ -274,9 +327,36 @@ function bindImport() {
       }
       if (selection.length) {
         const pdf = selection.length === 1 && /\.pdf$/i.test(selection[0].name);
+        const endpoint = `/api/projects/${targetId}/${pdf ? 'paper' : 'photos'}`;
         const form = new FormData();
         for (const file of selection) form.append(pdf ? 'file' : 'files', file);
-        await api(`/api/projects/${targetId}/${pdf ? 'paper' : 'photos'}`, { method: 'POST', form });
+        // == 已有成绩时先确认再覆盖（2026-12-09）==
+        //
+        // 后端在「换答题卡 + 该项目已有成绩」时返回 409，带 needs_confirm 与成绩条数。
+        // 原来直接把这个 409 当普通错误弹出来，用户会以为不支持换卷；
+        // 现在弹一个确认框说清后果，确认后带 force=true 重发。
+        try {
+          await api(endpoint, { method: 'POST', form });
+        } catch (e) {
+          // 后端把结构化信息放在 detail 里，api() 已挂到 err.detail 上
+          const info = e && e.detail && typeof e.detail === 'object' ? e.detail : null;
+          const needsConfirm = Boolean(info && info.needs_confirm)
+            || /needs_confirm/.test(String(e.message || ''));
+          if (!needsConfirm) throw e;
+          const count = (info && info.result_count != null) ? info.result_count : '若干';
+          const ok = confirm(
+            `这个考试已有 ${count} 份批改成绩。\n\n` +
+            `换成新的答题卡后，旧成绩将不再对应新试卷。\n\n` +
+            `点「确定」= 覆盖答题卡并清空旧成绩\n` +
+            `点「取消」= 不动现有数据（想保留旧成绩，请用「＋ 新建」另开一个考试）`);
+          if (!ok) {
+            $('#importSummary').textContent = '已取消，原有答题卡和成绩保持不变。';
+            return;
+          }
+          const form2 = new FormData();
+          for (const file of selection) form2.append(pdf ? 'file' : 'files', file);
+          await api(`${endpoint}?force=true`, { method: 'POST', form: form2 });
+        }
         S.paperVersion++;
       }
       await api(`/api/projects/${targetId}`, { method: 'PUT', body: details });
@@ -426,12 +506,160 @@ function showBubble(scope) {
   }
 }
 
+/* ---------------- 选择题答案：区间批量粘贴 ---------------- */
+
+// 打开「按区间粘贴答案」对话框。
+// 支持 1-10: ABDBABDACB 与 1:A 2:B 混写；解析与校验全部在后端完成，
+// 这里只负责收集输入、展示预览、确认后写入。
+async function openAnswerKeyPaste(scope) {
+  const project = S.project;
+  const q = curQ();
+  if (!project || !q) return;
+
+  const old = document.getElementById('answerKeyPasteDialog');
+  if (old) old.remove();
+
+  const mask = document.createElement('div');
+  mask.id = 'answerKeyPasteDialog';
+  mask.style.cssText = 'position:fixed;inset:0;background:#0006;z-index:9999;'
+    + 'display:flex;align-items:center;justify-content:center;';
+
+  const box = document.createElement('div');
+  box.style.cssText = 'background:#fff;border-radius:10px;width:min(760px,94vw);'
+    + 'max-height:88vh;display:flex;flex-direction:column;overflow:hidden;';
+
+  const head = document.createElement('div');
+  head.style.cssText = 'padding:14px 18px;border-bottom:1px solid #e3e6ec;'
+    + 'display:flex;justify-content:space-between;align-items:center;';
+  head.innerHTML = `<strong>批量粘贴标准答案 · 第 ${q.index} 题（${q.sub_count} 小题）</strong>`;
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'sm ghost';
+  closeBtn.textContent = '关闭';
+  closeBtn.onclick = () => mask.remove();
+  head.append(closeBtn);
+
+  const body = document.createElement('div');
+  body.style.cssText = 'padding:14px 18px;overflow:auto;flex:1;';
+
+  const tip = document.createElement('div');
+  tip.style.cssText = 'background:#eef3fb;border:1px solid #c9d8ef;border-radius:8px;'
+    + 'padding:10px 12px;margin-bottom:12px;font-size:13px;line-height:1.7;';
+  tip.innerHTML = '支持两种写法，可混用：<br>'
+    + '· 区间：<code>1-10: ABDBABDACB</code>（题号连续，字母按顺序对应）<br>'
+    + '· 逐题：<code>1:A 2:B 3:D</code><br>'
+    + '<b>答案必须覆盖全部小题，缺一个都不能保存，也不能用于批阅。</b>';
+  body.append(tip);
+
+  const ta = document.createElement('textarea');
+  ta.rows = 7;
+  ta.style.cssText = 'width:100%;box-sizing:border-box;font-size:13px;'
+    + 'font-family:Consolas,monospace;border:1px solid #e3e6ec;border-radius:6px;padding:8px;';
+  ta.placeholder = '1-10: ABDBABDACB\n11-20: CACDABDBDC\n21-30: BABBDADCDB';
+  ta.value = (q.bubble?.answer_key || '');
+  body.append(ta);
+
+  const result = document.createElement('div');
+  result.style.cssText = 'margin-top:12px;font-size:13px;line-height:1.7;';
+  body.append(result);
+
+  const foot = document.createElement('div');
+  foot.style.cssText = 'padding:12px 18px;border-top:1px solid #e3e6ec;'
+    + 'display:flex;gap:10px;justify-content:flex-end;';
+  const cancel = document.createElement('button');
+  cancel.className = 'sm outline';
+  cancel.textContent = '取消';
+  cancel.onclick = () => mask.remove();
+  const applyBtn = document.createElement('button');
+  applyBtn.className = 'sm emphasis';
+  applyBtn.textContent = '校验并保存';
+  applyBtn.disabled = true;
+  foot.append(cancel, applyBtn);
+
+  const endpoint = `/api/projects/${project.id}/questions/${q.id}/answer-key`;
+  let lastOk = false;
+
+  async function doPreview() {
+    lastOk = false;
+    applyBtn.disabled = true;
+    result.innerHTML = '<span style="color:#5b6472;">正在校验…</span>';
+    let data;
+    try {
+      data = await api(`${endpoint}/preview`, { method: 'POST', body: { text: ta.value } });
+    } catch (e) {
+      result.innerHTML = `<span style="color:#b3261e;">校验失败：${e.message}</span>`;
+      return;
+    }
+    const lines = [];
+    lines.push(`已解析 <b>${data.got_count}</b> / ${data.expected_count} 个答案`);
+    for (const err of data.errors || []) {
+      lines.push(`<div style="color:#b3261e;">✗ ${err}</div>`);
+    }
+    if ((data.warnings || []).length) {
+      for (const w of data.warnings) lines.push(`<div style="color:#8a6d00;">! ${w}</div>`);
+    }
+    if ((data.changes || []).length) {
+      lines.push('<div style="margin-top:6px;color:#5b6472;">与当前已保存答案的差异：</div>');
+      for (const c of data.changes.slice(0, 40)) {
+        lines.push(`<div style="color:#5b6472;">· ${c}</div>`);
+      }
+      if (data.changes.length > 40) {
+        lines.push(`<div style="color:#5b6472;">…共 ${data.changes.length} 处</div>`);
+      }
+    }
+    result.innerHTML = lines.join('');
+    lastOk = Boolean(data.complete);
+    applyBtn.disabled = !lastOk;
+  }
+
+  ta.addEventListener('input', () => {
+    clearTimeout(ta._t);
+    ta._t = setTimeout(doPreview, 400);
+  });
+
+  applyBtn.onclick = async () => {
+    if (!lastOk) return;
+    applyBtn.disabled = true;
+    try {
+      const saved = await api(`${endpoint}/apply`, { method: 'POST', body: { text: ta.value } });
+      // 同步到界面上的输入框，并触发保存
+      const field = $(`#${scope}BubbleRules [data-bubble="answer_key"]`);
+      if (field) {
+        field.value = saved.answer_key;
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+        field.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      mask.remove();
+      toast(`已保存第 ${q.index} 题 ${saved.count} 个标准答案`);
+    } catch (e) {
+      applyBtn.disabled = false;
+      result.innerHTML = `<span style="color:#b3261e;">保存失败：${e.message}</span>`;
+    }
+  };
+
+  box.append(head, body, foot);
+  mask.append(box);
+  document.body.append(mask);
+  ta.focus();
+  if (ta.value.trim()) doPreview();
+}
+
 function bindBubble() {
   for (const scope of ['local', 'online']) {
     for (const panel of ['Options', 'Rules']) {
       $(`#${scope}Bubble${panel}`).append($(`#bubble${panel}Template`).content.cloneNode(true));
     }
     fillBubble(scope);
+    // == 区间批量粘贴答案（2026-12-07）==
+    //
+    // 选择题常做成表格：题号一行、答案一行。摊平后逐字敲 30 个答案既慢又易错。
+    // 这里提供「1-10: ABDBABDACB」这种区间粘贴，交给服务端做确定性解析：
+    //   1) 先预览（含缺失/重复/越界/非法选项校验与新旧差异）
+    //   2) 用户确认后才写入
+    // 不完整的答案键一律拒绝写入，也不允许用于批阅（后端已硬校验）。
+    const pasteBtn = $(`#${scope}BubbleRules [data-bubble-action="paste-range"]`);
+    if (pasteBtn) {
+      pasteBtn.onclick = () => openAnswerKeyPaste(scope);
+    }
     const policy = $(`#${scope}BubbleOptions [data-bubble="policy"]`);
     policy.addEventListener('change', () => {
       if (!policy.selectedOptions[0]?.hasAttribute('data-legacy')) {
@@ -628,26 +856,64 @@ function localPageUrl(project, page, dpi) {
 
 function renderRegion() {
   const q = curQ(), region = q?.regions?.[0], hasPaper = Boolean(S.project?.paper_file);
-  const auto = Boolean(S.project?.auto_layout);
   const relative = hasPaper ? S.page % S.project.pages_per_student : 0;
   const currentSide = q?.regions?.some(part => part.page === relative);
   const busy = Boolean(S.job?.running);
   $('#btnDetectCard').disabled = !hasPaper || busy;
+  // 试卷/答案三个按钮：上传类只要项目存在即可用；AI 生成还取决于是否已用文档答案
+  for (const id of ['#btnUploadExam', '#btnUploadAnswers']) {
+    const btn = $(id);
+    if (btn) btn.disabled = busy || !S.project;
+  }
+  // AI 生成按钮的可用性由后端 answer-state 决定（是否有试卷、是否已用文档答案）。
+  // renderRegion 会被频繁调用，这里异步刷新且不阻塞渲染。
+  if (typeof refreshAnswerTools === 'function') refreshAnswerTools();
   $('#btnPairCards').disabled = !hasPaper || S.project.page_count < 2 || busy;
-  $('#localAutoLayout').checked = auto;
-  $('#localAutoLayout').disabled = !hasPaper || busy;
-  $('#localAutoLayoutHint').hidden = !auto || !hasPaper;
+  // 「逐份定位作答区」开关已按用户要求删除，这里不再同步它的状态。
+  // 「识别考生信息」是独立开关，默认打开；
+  // 它与作答区定位无关，即使手动框选也要保持可操作，
+  // 否则用户既看不到当前状态也无法修改。
+  const identify = S.project?.identify_student !== false;
+  $('#localIdentifyStudent').checked = identify;
+  $('#localIdentifyStudent').disabled = !hasPaper || busy;
+  $('#localIdentifyStudentHint').hidden = !hasPaper;
+  if (!$('#localIdentifyStudentHint').hidden) {
+    // == 2026-12-11 修正（我的 bug）：这里原来用 `auto` 三元判断 ==
+    //
+    // `auto` 原本是 `Boolean(S.project?.auto_layout)`，我在删除「逐份定位」
+    // 开关时把它一起删了，却漏改了这个文件里后续 3 处引用，
+    // 于是 renderRegion() 抛 `auto is not defined`，
+    // **连带 renderPage() 后面的预览图加载全部中断** —— 用户看到的就是
+    // 「答题卡预览打不开」。真实报错见页面底部 toast。
+    //
+    // 逐份定位已删除，auto 恒为 false，所以固定用「手动框选」这句说明。
+    // 姓名识别仍是独立开关，与作答区定位无关，下面照常提示会读取姓名。
+    $('#localIdentifyStudentHint').textContent =
+      '会读取考生姓名与准考证号，用于成绩统计。';
+  }
   $('#pageStage').classList.toggle('selecting', S.selecting);
   $('#btnRegion').disabled = !q || !hasPaper || busy;
   $('#btnRegion').setAttribute('aria-pressed', String(S.selecting));
-  $('#btnRegion').textContent = S.selecting ? '拖拽框选 · 点击取消'
-    : auto && currentSide ? '手动框选此页'
-    : currentSide ? `已框选第 ${relative + 1} 面 · 重新框选`
-    : region ? '补框本题续答区' : '框选答案区域';
-  $('#btnClearRegion').disabled = busy || (auto ? !q?.page_regions?.[S.page] : !currentSide);
+  // 「完成框选」只在框选模式中出现
+  const doneBtn = $('#btnRegionDone');
+  if (doneBtn) doneBtn.hidden = !S.selecting;
+  // 按钮文字：框选模式中提示当前已框几块，便于确认是否还要继续加
+  //
+  // == 2026-12-09 措辞修正 ==
+  // 原来框过一块后按钮写「重新框选本题」，但实际逻辑已经是**追加**，
+  // 「重新」会让用户以为会覆盖掉原来那块。改为「继续框选」。
+  // 想重来请点右边的「清除」。
+  const boxCount = (q?.regions || []).length;
+  $('#btnRegion').textContent = S.selecting
+    ? (boxCount ? `继续框选（已框 ${boxCount} 块）· 点此取消` : '拖拽框选 · 点此取消')
+    : boxCount ? `继续框选（已框 ${boxCount} 块）` : '框选答案区域';
+  // 2026-12-11：原为 `auto ? !q?.page_regions?.[S.page] : !currentSide`。
+  // 逐份定位已删除，auto 恒为 false，直接按「本页有没有框」判断。
+  $('#btnClearRegion').disabled = busy || !currentSide;
   $('#regionHint').textContent = S.selecting ? '在答题卡上拖拽绘制答案框'
     : hasPaper ? `第 ${Math.floor(S.page / S.project.pages_per_student) + 1} 份 · 第 ${S.page % S.project.pages_per_student + 1} 面` : '';
-  $('#btnTrial').disabled = !hasPaper || !region || busy;
+  // 只要本题有任何一块作答区就能试运行（多块时 regions[0] 未必在当前页）
+  $('#btnTrial').disabled = !hasPaper || !boxCount || busy;
   $('#btnGrade').disabled = Boolean(S.job?.running) || !hasPaper || !S.project.questions.some((item) => item.regions?.length);
 }
 
@@ -693,15 +959,12 @@ function drawOverlay() {
   }
   const relative = S.page % S.project.pages_per_student;
   let shown = q.regions || [];
-  if (S.project.auto_layout) {
-    const trial = S.trialRegion;
-    const result = S.results.find(r => r.question_id === q.id && r.student_index === Math.floor(S.page / S.project.pages_per_student));
-    const r = (trial?.question === q.id && trial.student === Math.floor(S.page / S.project.pages_per_student)
-      ? trial.regions.find(part => part.page === relative) : null) ||
-      q.page_regions?.[S.page] ||
-      (result?.regions?.length ? result.regions : [result?.region]).find(part => part?.page === relative);
-    shown = r ? [r] : [];
-  }
+  // == 2026-12-11：逐份定位已删除，作答区一律取题目自己的 regions ==
+  //
+  // 这里原来有一段 `if (S.project.auto_layout) { ... }`：会去
+  // trialRegion / page_regions / 批阅结果里找「这一份卷子在这一页」的框。
+  // 现在「逐份定位作答区」已按用户要求整体删除，auto_layout 恒为 false，
+  // 那段永不执行，所以直接删掉，只保留「用题目自己的 regions」。
   for (const r of shown) {
     if (r.page === relative) answerBox(r.x * W, r.y * H, r.w * W, r.h * H);
   }
@@ -720,6 +983,7 @@ function bindCanvas() {
     if (!S.selecting || !curQ() || event.button !== 0) return;
     const p = pos(event);
     c.setPointerCapture(event.pointerId);
+    // 记录是否按住了 Ctrl：按住表示「追加一块」，松开表示「替换本页原来的框」
     S.drag = { x1: p.x, y1: p.y, x2: p.x, y2: p.y, live: true };
   });
   c.addEventListener('pointermove', (event) => {
@@ -743,20 +1007,44 @@ function bindCanvas() {
       label: '手动框选',
       x: Math.min(x1, x2) / c.width, y: Math.min(y1, y2) / c.height, w, h,
     };
-    const samePage = (q.regions || []).find(part => part.page === region.page);
-    if (!S.project.auto_layout || !samePage || q.template_page === S.page) {
-      q.regions = [...(q.regions || []).filter(part => part.page !== region.page), region].sort((a, b) => a.page - b.page);
-      if (q.regions[0].page === region.page) q.template_page = S.page;
+    // == 2026-12-09：框选模式内一律「追加」==
+    //
+    // 用户要求：点按钮进入框选模式后，可以一直框、一直加，
+    // 全部框完再点「完成框选」。所以这里不再按 Ctrl 区分追加/替换：
+    //   · 框选模式中（S.selecting）→ 追加一块
+    //   · 如果想替换，先点「清除」再框，或退出框选后重新进入
+    //
+    // 兼容说明：旧行为是「同一页只保留一个框」，跨页或分多处作答时框不进去，
+    // 现在由「完成框选」显式结束，语义更清楚。
+    const existing = (q.regions || []);
+    const dup = existing.some(part => part.page === region.page
+      && Math.abs(part.x - region.x) < 0.01 && Math.abs(part.y - region.y) < 0.01
+      && Math.abs(part.w - region.w) < 0.01 && Math.abs(part.h - region.h) < 0.01);
+    if (dup) {
+      toast('这块区域已经框过了');
+      drawOverlay();
+      return;
     }
-    if (S.project.auto_layout) {
-      (q.page_regions ||= {})[S.page] = region;
+    // 2026-12-11：逐份定位已删除，auto_layout 恒为 false，
+    // 原来 if/else 里的 else 分支（写 page_regions）永不执行，已移除。
+    q.regions = [...existing, region].sort((a, b) => a.page - b.page);
+    {
+      const samePageCount = q.regions.filter(part => part.page === region.page).length;
+      const total = q.regions.length;
+      toast(total === 1 ? '已框 1 块' : `已框 ${total} 块（本页 ${samePageCount} 块）`);
+      if (q.regions[0] && q.regions[0].page === region.page) q.template_page = S.page;
     }
     S.trialRegion = null;
-    S.selecting = false;
+    // == 2026-12-09：框完一块后**保持框选模式**，不要自动退出 ==
+    //
+    // 原来这里直接 `S.selecting = false`，框完第一块就退出，
+    // 用户想再框第二块（一题跨左右页）还得重新点按钮，体验上像「只能框一块」。
+    // 现在保持在框选模式，可以一直加；由「完成框选」或「点此取消」来结束。
+    // 手动框选了作答区：直接保存。
+    // 「逐份定位作答区」已按用户要求删除，不再有需要连带关闭的开关。
+    saveProject();
     drawOverlay();
     renderRegion();
-    saveProject();
-    toast(`已框选第 ${q.index} 题作答区`);
   });
 
   $('#btnRegion').onclick = () => {
@@ -764,9 +1052,21 @@ function bindCanvas() {
     renderRegion();
     if (S.selecting) $('#paperViewport').scrollIntoView({ block: 'nearest' });
   };
+  // == 完成框选（2026-12-09）==
+  // 框选模式下可以一直框、一直加，点这个按钮结束并保存。
+  $('#btnRegionDone').onclick = () => {
+    S.selecting = false;
+    renderRegion();
+    drawOverlay();
+    const q = curQ();
+    const n = q?.regions?.length || 0;
+    saveProject();
+    toast(n ? `框选完成，本题共 ${n} 块作答区` : '框选完成');
+  };
   $('#btnClearRegion').onclick = () => {
-    if (S.project.auto_layout) delete curQ().page_regions[S.page];
-    else curQ().regions = curQ().regions.filter(part => part.page !== S.page % S.project.pages_per_student);
+    // 2026-12-11：逐份定位已删除，不再有 page_regions 需要清，
+    // 直接按页从 regions 里剔除本页的框。
+    curQ().regions = curQ().regions.filter(part => part.page !== S.page % S.project.pages_per_student);
     S.trialRegion = null;
     S.selecting = false;
     drawOverlay();
@@ -789,25 +1089,30 @@ function bindCardLayout() {
   const form = $('#cardLayoutForm'), dialog = $('#cardLayoutDialog');
   const scan = $('#btnCardScan'), apply = $('#btnCardApply'), close = $('#btnCardClose');
   const status = $('#cardLayoutStatus'), review = $('#cardLayoutReview'), rows = $('#cardLayoutRows');
+  // 核对横幅：识别完成后告诉用户「框选可能不准」，见 scan 回调里的说明
+  const reviewBanner = $('#cardLayoutBanner');
   let project, page, detected = [];
   const pageCountNote = () => project.page_count < project.pages_per_student
     ? ` 当前只导入了 ${project.page_count} 页，设置为每份 ${project.pages_per_student} 页，请核对。` : '';
 
-  $('#localAutoLayout').onchange = (event) => {
-    if (event.target.checked) {
-      event.target.checked = Boolean(S.project?.auto_layout);
-      $('#btnDetectCard').click();
-    } else {
-      saveProject({auto_layout: false});
-      drawOverlay();
-      renderRegion();
-    }
+  // == 2026-12-11 按用户要求删除「逐份定位作答区」开关的绑定 ==
+  //
+  // 原来这里给 `#localAutoLayout` 绑 onchange：勾选时弹出识别对话框、
+  // 取消时写回 auto_layout=false。该复选框已从界面上删除，
+  // 继续绑定会让 `$('#localAutoLayout')` 返回 null 并抛 TypeError，
+  // 整个 bindCardLayout 初始化失败 —— 连带「自动识别答题区域」按钮也点不动。
+  //
+  // 识别入口保留在 `#btnDetectCard`（「自动识别答题区域」按钮）上。
+  // 识别考生信息：完全独立的开关，默认打开。
+  $('#localIdentifyStudent').onchange = (event) => {
+    saveProject({identify_student: event.target.checked});
   };
   $('#btnDetectCard').onclick = () => {
     project = S.project;
     page = S.page;
     detected = [];
     review.hidden = apply.hidden = $('#cardLayoutPreview').hidden = true;
+    if (reviewBanner) reviewBanner.hidden = true;
     scan.hidden = false;
     rows.replaceChildren();
     status.textContent = `以当前第 ${Math.floor(page / project.pages_per_student) + 1} 份答题卡为样卷。` + pageCountNote();
@@ -827,7 +1132,7 @@ function bindCardLayout() {
         const fallback = project.questions.find(old => (!q.printed || old.regions?.length) && old.index === q.index &&
           (!old.regions?.length || old.regions.some(part => q.parts.some(p => p.region.page === part.page))));
         const selected = options.includes(q.question_type) ? q.question_type : (fallback?.question_type || '解答题');
-        return `<div class="card-layout-row">
+        return `<div class="card-layout-row${q.printed ? '' : ' needs-review'}">
           <div><label class="rpa-check"><input class="card-use" type="checkbox" checked> ${q.parts.length > 1 ? '跨页作答' : `第 ${q.sample_page + 1} 页`}</label>
           ${q.parts.map((part, j) => `<button type="button" class="sm card-preview-button" data-row="${i}" data-part="${j}">${j ? `第 ${part.sample_page + 1} 页续答` : '查看作答区'}</button>`).join(' ')}</div>
           <div class="field"><label for="card-index-${i}">题号</label><input id="card-index-${i}" type="number" min="1" max="999" value="${q.index}" required></div>
@@ -850,6 +1155,29 @@ function bindCardLayout() {
         : '阅卷时识别考生信息。';
       const warnings = result.warnings?.length ? ` ${result.warnings.join('；')}。` : '';
       status.textContent = `${matching}找到 ${detected.length} 个作答区。${identity}${warnings}` + pageCountNote();
+
+      // == 2026-12-11 按用户要求：模型识别完成后必须提示手动核对 ==
+      //
+      // 用户原话：「模型识别完，提示手动核对框选区域」。
+      //
+      // 作答区全部由视觉模型看图定位，没有第二重证据可以保证位置准确，
+      // 所以这里**无条件显示核对横幅**，并把每行的「查看作答区」按钮标黄，
+      // 引导老师逐个点开确认。不再区分「模型定位 / 版面定位」两种强弱提示。
+      if (reviewBanner) {
+        const need = Number(result.needs_review) || detected.length;
+        if (detected.length) {
+          reviewBanner.hidden = false;
+          reviewBanner.className = 'review-banner warn';
+          reviewBanner.innerHTML =
+            `<strong>请手动核对框选区域</strong><br>${esc(result.review_hint || '')}`
+            + `<div class="review-banner-detail">`
+            + `共 ${detected.length} 个作答区，位置由模型判断，可能有偏差。`
+            + `核对无误后再点「保存作答区和题目信息」。</div>`;
+        } else {
+          reviewBanner.hidden = true;
+        }
+      }
+
       scan.hidden = true;
       review.hidden = apply.hidden = false;
     } catch (e) { status.textContent = e.message + pageCountNote(); }
@@ -867,6 +1195,60 @@ function bindCardLayout() {
     preview.hidden = false;
     preview.scrollIntoView({block:'nearest'});
   };
+  // == 2026-12-11 修复 D1（验收者 vf-264 报，vf-265 复核出文案 bug）==
+  //
+  // 光在 onsubmit 里检查没用：浏览器原生表单校验（required / min / max）
+  // 发生在 **submit 事件之前**。字段不合法时，onsubmit 压根不会执行，
+  // 用户点按钮看到的就是「毫无反应」——对话框不关、无 toast、无提示。
+  //
+  // 所以必须监听 invalid 事件：它会在原生校验失败时对**每个**无效字段触发一次。
+  //
+  // 【vf-265 复核出的 bug】第一版用 `row.querySelector('label[for]')` 取字段名，
+  // 而它返回的是**这一行第一个** label（永远是「题号」），与当前无效字段无关。
+  // 实测：清空「满分」也提示「题号没填」，清空「小题数」还是「题号没填」。
+  //
+  // 现在改为**用无效字段自己的 id 反查 label[for=该id]**，
+  // 找不到再退回最近的 .field 容器里的 label，最后才用「必填项」。
+  // == 2026-12-11 修复（验收者 vf-266/sol 指出）：多个字段同时无效时只报第一个 ==
+  //
+  // 诊断实测（evidence/diag-status-writes.py，真 Chrome + 劫持 textContent）：
+  // 三次 invalid 各写了一次 status（题号→小题数→满分），最后留下「满分」。
+  // 而 :invalid 顺序和 invalid 触发顺序**都是正确的**，问题就是「覆写」本身。
+  //
+  // 试过 form.oninvalid（赋值式）——实测**完全收不到事件**：
+  // 因为我在捕获阶段 preventDefault()，而 oninvalid 是冒泡阶段的属性处理器，
+  // 被前面的 preventDefault 拦掉了。
+  //
+  // 所以仍然用 addEventListener(capture)，但加一个**本批次标志**：
+  // 只写第一次，后面全部跳过。标志在一次提交结束后（setTimeout 0）复位。
+  let reportedThisBatch = false;
+  form.addEventListener('invalid', (event) => {
+    event.preventDefault();               // 关掉浏览器自带气泡（位置常被对话框遮住）
+    if (reportedThisBatch) { return; }    // 本批次已提示过，不再覆写
+    reportedThisBatch = true;
+    const field = event.target;
+    if (!field) { return; }
+    const row = field.closest('.card-layout-row');
+    const rowNo = row ? Array.from(rows.children).indexOf(row) + 1 : 0;
+    // 按字段自己的 id 精确找 label（旧版用 row.querySelector('label[for]')
+    // 取的是行内第一个 label，永远返回「题号」）
+    let label = '';
+    if (field.id) {
+      const own = row?.querySelector(`label[for="${field.id}"]`)
+        || form.querySelector(`label[for="${field.id}"]`);
+      label = own?.textContent?.trim() || '';
+    }
+    if (!label) {
+      label = field.closest('.field')?.querySelector('label')?.textContent?.trim() || '必填项';
+    }
+    status.textContent = (rowNo ? `第 ${rowNo} 行` : '')
+      + `「${label}」没填或格式不对，请补全后再点「保存作答区和题目信息」。`;
+    field.focus?.();
+    // 一次校验的所有 invalid 在同一个任务里同步派发完，
+    // 下一轮事件循环再复位标志，保证下一次点击仍能提示
+    setTimeout(() => { reportedThisBatch = false; }, 0);
+  }, true);
+
   form.onsubmit = async (event) => {
     event.preventDefault();
     if (apply.hidden || project !== S.project) return;
@@ -874,6 +1256,14 @@ function bindCardLayout() {
       ? [{...card, index: $(`#card-index-${i}`).valueAsNumber, question_type: $(`#card-type-${i}`).value,
         sub_count: $(`#card-sub-${i}`).valueAsNumber, full_score: $(`#card-full-${i}`).valueAsNumber}] : []);
     if (!selected.length) { status.textContent = '至少勾选一个作答区。'; return; }
+    // == 2026-12-11 说明（验收者 vf-265 复核）==
+    //
+    // 我原本在这里加了一段「满分缺失就提示」的检查，但 vf-265 实测证明它是**死代码**：
+    // 字段带 required 时，浏览器原生校验先跑，触发 invalid 事件并阻止提交，
+    // onsubmit 根本不会执行。所以那段检查永远到不了。
+    //
+    // 真正生效的是上面那个 invalid 事件监听（它已经能正确指出是哪个字段）。
+    // 这里不再重复检查，避免留一段「看起来在防护、实际不执行」的代码误导后来者。
     const keys = selected.map(q => `${q.region.page}/${q.index}`);
     if (new Set(keys).size !== keys.length) { status.textContent = '同一页的题号需要各不相同。'; return; }
     close.disabled = apply.disabled = true;
@@ -900,7 +1290,20 @@ function bindCardLayout() {
         else questions.push(values);
       }
       await flushSave();
-      const saved = await api(`/api/projects/${project.id}`, {method:'PUT', body:{questions, auto_layout:true}});
+      // == 2026-12-11 修复 D2（验收者 vf-264 报）：不得覆盖用户的「识别考生信息」选择 ==
+      //
+      // 原来这里写死 `identify_student: true`。后果：用户手动取消勾选「识别考生信息」
+      // （PUT 已确认能落盘为 false），只要再走一次「保存作答区和题目信息」，
+      // 这个开关就被悄悄改回 true —— 用户不知道，下次批阅又会去读姓名。
+      //
+      // 现在改为**沿用项目当前值**：用户关了就保持关，开着就保持开。
+      // 「默认打开」由新建项目时 `identify_student=True` 保证（见 main.py），
+      // 不需要在这里每次强行置 true。
+      //
+      // 「逐份定位」已整体删除，所以 auto_layout 固定写 false。
+      const saved = await api(`/api/projects/${project.id}`, {method:'PUT',
+        body:{questions, auto_layout: false,
+              identify_student: project.identify_student !== false}});
       Object.assign(project, saved);
       S.qi = saved.questions.findIndex(q => q.index === selected[0].index && q.regions[0]?.page === selected[0].region.page);
       S.page = selected[0].sample_page;
@@ -1297,8 +1700,22 @@ function bindCardPairing() {
       S.paperVersion++;
       await selectProject(id, curQ()?.id);
       dialog.close();
-      toast(result.reset_regions
-        ? `归类已保存。${result.reset_regions} 道题需重新框选作答区。` : `归类已保存，每份 ${current.size} 页。`);
+      // == 2026-12-10 新增（验收者 vf-255）：必须提示身份冲突 ==
+      //
+      // 后端在「两份已确认身份的卷被合并成一组」时会丢弃冲突身份，
+      // 并在返回里给出 identity_conflicts（组号列表）。
+      // 之前前端完全没读这个字段，用户只看到「归类已保存」，
+      // 完全不知道有考生的姓名已经被丢掉、需要重新确认。
+      const conflicts = Array.isArray(result.identity_conflicts) ? result.identity_conflicts : [];
+      if (conflicts.length) {
+        const groups = conflicts.map(n => `第 ${Number(n) + 1} 组`).join('、');
+        toast(`${groups}原本是不同考生、身份无法自动判断，已清空这些组的姓名与考号，请重新核对后再批阅。`, 9000);
+      } else if (result.blocked) {
+        toast(`归类已保存，但项目仍处于「需要核对」状态：${result.blocked_reason || ''}请核对后再批阅。`, 9000);
+      } else {
+        toast(result.reset_regions
+          ? `归类已保存。${result.reset_regions} 道题需重新框选作答区。` : `归类已保存，每份 ${current.size} 页。`);
+      }
     } catch (error) {
       status.textContent = error.message;
     } finally {
@@ -1339,6 +1756,16 @@ async function startGrade(failedOnly = false) {
     if (project !== S.project) return;
     S.job = job;
     toast(failedOnly ? '正在逐项补批' : '已开始批阅');
+    // == 2026-12-10：拿到启动响应就立刻画出进度条 ==
+    //
+    // 原来这里只存 job 不渲染，进度条要等 pollJob 的第一次轮询（900ms 后）
+    // 才会出现。而后端刚开始批阅时的同步初始化会占住事件循环几秒到十几秒，
+    // 那次 GET /job 实测要 8~21 秒才返回 —— 用户看到的就是「点了之后
+    // 要等 15 秒进度条才出来」。
+    //
+    // 启动响应里已经带着 total（后端在返回前就算好了），
+    // 所以这里直接渲染一次 0/total，进度条立即出现，不必等任何网络请求。
+    renderJob(job);
     setBusy(job.running);
     pollJob();
   } catch (e) { toast('启动失败：' + e.message); setBusy(Boolean(S.job?.running)); }
@@ -1361,14 +1788,24 @@ async function trialGrade() {
       method: 'POST', body: { question_id: q.id, page, double_pass },
     });
     if (request !== trialGrade.request || !dialog.open) return;
-    if (project.auto_layout && r.region) {
+    // == 2026-12-11 修正：删掉对 auto_layout 的依赖，否则姓名永远不显示 ==
+    //
+    // 原来这里写 `project.auto_layout && r.region`：逐份定位模式下才把试批的
+    // 区域画到图上。现在逐份定位已删除，auto_layout 恒为 false，
+    // 这个判断永远不成立 —— 试批框不会显示，也就看不出模型框到哪了。
+    //
+    // 改成只要后端返回了区域就画出来（试批本来就是为了看这一块）。
+    if (r.region) {
       S.trialRegion = {student:Math.floor(r.page / project.pages_per_student), question:q.id, regions:r.regions || [r.region]};
       drawOverlay();
     }
     const identity = r.identity;
+    // 姓名同理：原来绑在 auto_layout 上，现在只看「是否开启识别考生信息」。
+    // 「识别考生信息」与作答区定位本来就是两个独立开关（见 schemas.py 的说明）。
+    const showIdentity = project.identify_student !== false && identity;
     box.innerHTML = `<div class="trial-score">${r.score} / ${r.full_score} 分</div>
       <p class="hint">第 ${r.page + 1} 页 · ${r.mock ? '离线模拟，仅供流程演练' : (r.double_pass ? '双评结果' : '单评结果')} · 未计入统计</p>
-      ${project.auto_layout ? `<p>姓名 ${esc(identity.student || '待核对')}　准考证号 ${esc(identity.exam_number || '待核对')}${identity.identity_review ? ' · 身份待核对' : ''}</p>` : ''}
+      ${showIdentity ? `<p>姓名 ${esc(identity.student || '待核对')}　准考证号 ${esc(identity.exam_number || '待核对')}${identity.identity_review ? ' · 身份待核对' : ''}</p>` : ''}
       <div class="trial-text"><img alt="本次试运行的答案区"><b>答案识别</b><br>${esc(r.transcript || '未识别到内容')}</div>
       <div class="trial-text"><b>给分说明</b><br>${esc(r.comment || '—')}</div>
       ${(r.dimensions || []).map((d) => `<div class="trial-text">${esc(d.name)} · ${d.score}${d.max == null ? ' 分' : ` / ${d.max}`}<br>${esc(d.reason)}</div>`).join('')}`;
@@ -1384,8 +1821,15 @@ function setBusy(on) {
   $('#localDoublePass').disabled = on;
   $('#btnDeleteProject').disabled = on || !S.project;
   updateQuestionDeleteButton();
+  // == 停止按钮常驻显示，批阅中才可点 ==
+  //
+  // 原来批阅结束就把按钮藏掉（hidden = !on），导致两个问题：
+  //   1) 用户在批阅刚开始时点「开始」后，按钮消失得比状态更新快，看不到停止入口；
+  //   2) 批阅中途刷新页面（或状态没同步上）时，明明在跑却没有停止按钮。
+  // 现在永远显示，只是非批阅状态下置灰。
   $('#btnGrade').hidden = on;
-  $('#btnCancel').hidden = !on;
+  $('#btnCancel').hidden = false;
+  $('#btnCancel').disabled = !on;
   $('#jobPill').hidden = !on;
   if (on) $('#jobPill').className = 'pill warn';
   renderRegion();
@@ -1470,9 +1914,19 @@ function renderLocalScoreTable(selected) {
   tb.innerHTML = s.students.map(st => {
     const status = [st.errors && '批阅异常', st.review && '评分待复核', st.identity_review && '身份待核对'].filter(Boolean).join(' · ');
     const subscoreNote = selected ? st.subquestion_notes?.[selected.id] : '';
+    // == 2026-12-10 新增（验收者 vf-251）：前端标出哪些小题分是系统补全的 ==
+    //
+    // 后端 report.compute 已经在 subquestion_filled 里给出编号列表，
+    // 但前端一直没读它 —— 用户界面上分不清「模型给的分」和「系统猜的分」。
+    // 这里给补全的小题分加一个星号 + tooltip 说明。
+    const filledParts = selected ? (st.subquestion_filled?.[selected.id] || []) : [];
     const columns = selected
-      ? `<td class="num local-score">${score(st.by_q[selected.id])}</td>${parts.map(n =>
-        `<td class="num subquestion-cell"${subscoreNote ? ` title="${esc(subscoreNote)}"` : ''}>${score(st.by_subquestion?.[selected.id]?.[n])}</td>`).join('')}`
+      ? `<td class="num local-score">${score(st.by_q[selected.id])}</td>${parts.map(n => {
+        const isFilled = filledParts.includes(n);
+        const tip = [subscoreNote, isFilled ? '此小题分为系统按总分补全（非模型判断）' : '']
+          .filter(Boolean).join('；');
+        return `<td class="num subquestion-cell${isFilled ? ' repaired' : ''}"${tip ? ` title="${esc(tip)}"` : ''}>${score(st.by_subquestion?.[selected.id]?.[n])}${isFilled ? '<span class="repaired-mark" aria-label="系统补全">*</span>' : ''}</td>`;
+      }).join('')}`
       : `<td class="num local-score">${score(st.total)}</td>
         <td>${qs.map(q => `<span class="question-score">${q.index}题 <b>${score(st.by_q[q.id])}</b></span>`).join('　')}</td>
         <td class="num">${st.rank ?? '—'}</td><td>${status || '正常'}</td>`;
@@ -1520,6 +1974,7 @@ function renderReport() {
     return `<div class="result-card">
       <div class="hd"><b>${esc(name)}</b><span class="sc">${total}</span></div>
       ${st?.exam_number || st?.identity_review ? `<div class="hint">准考证号 ${esc(st.exam_number || '—')}${st.identity_review ? ' · 身份待核对' : ''}</div>` : ''}
+      <button type="button" class="sm" data-identity="${studentIndex}">${st?.identity_review ? '核对考生信息' : '修改考生信息'}</button>
       ${subquestions}
       ${subscoreNote ? `<div class="hint">小题分待核对 · ${esc(subscoreNote)}</div>
         <button type="button" class="sm" data-subscores="${esc(items[0].id)}">补录小题分</button>` : ''}
@@ -1549,6 +2004,57 @@ function bindSubscoreEditor() {
   const close = $('#btnCloseSubscores');
   let selected;
   $('#resultCards').addEventListener('click', event => {
+    // == 2026-12-10 新增（验收者 vf-2511 连续三轮指出）：人工确认身份入口 ==
+    //
+    // 之前桌面只能「查看」姓名与考号，没有提交入口 —— 后端确认接口虽然可用，
+    // 但界面上做不了，等于人工确认这个功能对用户不存在。
+    //
+    // 这里加一个简单流程：点按钮 -> 弹输入框填姓名/考号 -> 提交时带上
+    // 项目当前的 paper_generation / group_version 作为凭证。
+    //   428 = 没带凭证（不该发生，我们自己带）
+    //   409 = 凭证过期（换卷或重新归类了）-> 提示刷新重来，不自动重发
+    const idBtn = event.target.closest('[data-identity]');
+    if (idBtn && S.project) {
+      const studentIndex = Number(idBtn.dataset.identity);
+      const st = (S.summary?.students || []).find(s => s.index === studentIndex);
+      const currentName = st?.name || '';
+      const currentNumber = st?.exam_number || '';
+      const name = window.prompt('请输入考生姓名（不能留空）', currentName);
+      if (name === null) return;
+      const trimmed = String(name).trim();
+      if (!trimmed) { toast('姓名不能为空。'); return; }
+      const number = window.prompt('请输入准考证号（可留空）', currentNumber);
+      if (number === null) return;
+      const project = S.project;
+      fetch(`/api/projects/${project.id}/identity/${studentIndex}`, {
+        method: 'PUT',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          student: trimmed,
+          exam_number: String(number).trim(),
+          paper_generation: project.paper_generation ?? 0,
+          group_version: project.group_version ?? 0,
+        }),
+      }).then(async response => {
+        if (response.ok) {
+          const saved = await response.json().catch(() => ({}));
+          toast(saved.updated > 0
+            ? `已保存：${trimmed}${saved.exam_number ? ' / ' + saved.exam_number : ''}`
+            : `已记录：${trimmed}（批阅后会自动套用）`);
+          await selectProject(project.id, curQ()?.id);
+          return;
+        }
+        const error = await response.json().catch(() => null);
+        const detail = error?.detail || `HTTP ${response.status}`;
+        if (response.status === 409) {
+          toast(`卷子分组或答题卡刚变过，请刷新后重新确认。${detail}`, 8000);
+          await selectProject(project.id, curQ()?.id);
+        } else {
+          toast(`保存失败：${detail}`, 6000);
+        }
+      }).catch(() => toast('保存失败，请重试。'));
+      return;
+    }
     const button = event.target.closest('[data-subscores]');
     if (!button || !S.project) return;
     const item = S.results.find(result => result.id === button.dataset.subscores);
@@ -1920,7 +2426,19 @@ function bindOnlineEditor() {
     toggle.setAttribute('aria-expanded','false');
   }
   async function changeQuestion(action,target = '') {
-    if (S.rpa.busy || S.rpa.job?.running || !onlineMenu) return;
+    // == 2026-12-11 修正（验收者 vf-278 用真实无头浏览器实测指出）==
+    //
+    // 原来这里是 `if (S.rpa.busy || S.rpa.job?.running || !onlineMenu) return;`
+    // —— 只要在批阅就 early-return，**连请求都不发**。
+    //
+    // 后果：换题暂停的提示让老师「切换并核对本题的题干」，但下拉菜单点了没反应、
+    // 也不会有任何提示。我上一版只放开了后端 /questions/change 的 409，
+    // 前端这层根本没走过 —— 老师照提示操作仍然是死路。
+    //
+    // 修法：暂停状态（pause_state === 'paused'）时允许换题。
+    // 其它 running 场景（真正在批、正在取数）仍然拦住。
+    const paused = S.rpa.job?.pause_state === 'paused';
+    if (S.rpa.busy || (S.rpa.job?.running && !paused) || !onlineMenu) return;
     if (action === 'delete' && !confirm('删除题目 ' + target + '？')) return;
     const deletingCurrent = action === 'delete' && target === onlineMenu.current;
     const question = deletingCurrent ? null : readOnlineQuestion();
@@ -2243,9 +2761,24 @@ function renderRpaControls() {
   const rpa = S.rpa;
   const running = Boolean(rpa.job?.running);
   const reviewing = running && Boolean(rpa.job.review);
-  const locked = rpa.busy || running || !rpa.options;
+  // == 2026-12-11 修正（验收者 vf-278 实测）==
+  //
+  // 「换题暂停」要老师去改题干/答案/规则，所以暂停时**不能锁**题目设置区。
+  // 原来 `locked` 只看 running，暂停时整块设置都是 disabled —— 老师照着
+  // 提示去操作，看到的全是灰的，什么也改不了。
+  //
+  // 只放开「暂停中」这一种情况：真正在批阅、正在取数时仍然锁。
+  // 注意 `paused` 在下面（原 2803 行）已有定义，这里直接用，不要重复声明。
+  const isPaused = running && rpa.job.pause_state === 'paused';
+  const locked = rpa.busy || (running && !isPaused) || !rpa.options;
   const monitor = rpa.activity === 'start' || (running && rpa.job.report_id != null) || rpa.summary;
   document.body.classList.toggle('rpa-summary', rpa.summary);
+  // == 2026-12-11 新增（验收者 vf-278 实测）==
+  //
+  // 暂停中要让题目设置区显示出来（换题暂停要求老师改题干/答案/规则）。
+  // style.css 里 `body.rpa-monitor.rpa-paused .rpa-setup { display:block }`
+  // 靠的就是这个类。
+  document.body.classList.toggle('rpa-paused', isPaused);
   $('#btnRpaBack').hidden = !rpa.summary;
   const monitorChanged = document.body.classList.contains('rpa-monitor') !== monitor;
   if (monitorChanged) {
@@ -2763,7 +3296,8 @@ function renderRpaJob(job) {
     input.value = formatScore(preview.score);
   }
   const status = $('#rpaJob');
-  status.hidden = !job.message || (!job.running && !rpa.summary);
+  // 只有 note 没有 message 时状态栏也要显示（否则提示被整个藏掉）
+  status.hidden = (!job.message && !job.note) || (!job.running && !rpa.summary);
   const confirmed = Math.max(0, Number(job.confirmed) || 0);
   const hasLimit = Number.isFinite(job.limit) && job.limit > 0;
   const complete = !job.running && hasLimit && confirmed >= job.limit && !job.pending;
@@ -2772,8 +3306,41 @@ function renderRpaJob(job) {
     job.running ? '正在批量阅卷' : complete ? '本轮已完成' : '批量已停止';
   setText($('#rpaJobTitle'), title);
   setText($('#rpaCount'), hasLimit ? `${confirmed} / ${job.limit} 份` : `已确认 ${confirmed} 份`);
-  setText($('#rpaJobMessage'), job.duplicate_wait ? job.message : paused ? '核对答卷后可继续本轮阅卷。' :
-    pausing && job.pending ? '当前份正在提交或确认换卷，完成后暂停。' : job.message);
+  // == 2026-12-11 再修正（验收者 vf-276 实测指出）==
+  //
+  // 原来这里写的是：
+  //   job.duplicate_wait ? job.message : paused ? '核对答卷后可继续本轮阅卷。' : ...
+  //
+  // 只要 paused 为真就把 message 换成固定文案。这本来是给「老师主动暂停」
+  // 用的——那种场景确实没必要显示内部状态。
+  //
+  // 但「疑似错答其他题目」引起的暂停用的也是 pause_state='paused'，
+  // 而它的**原因全在 message 里**（「已暂停：第 N 份的作答内容疑似属于
+  // 另一道题（依据…）。请先切换并核对…」）。被替换成通用文案后，
+  // 老师只知道停了，**不知道为什么要停、该改什么** —— 暂停功能的价值就没了。
+  //
+  // 判据：message 里带「疑似」这类具体原因时就显示 message，否则用通用文案。
+  // 这样主动暂停仍然是原来那句，换题暂停能把原因说清楚。
+  const pauseHasReason = paused && /疑似|另一道题/.test(job.message || '');
+  setText($('#rpaJobMessage'),
+    job.duplicate_wait ? job.message
+      : pauseHasReason ? job.message
+      : paused ? '核对答卷后可继续本轮阅卷。'
+      : pausing && job.pending ? '当前份正在提交或确认换卷，完成后暂停。'
+      : job.message);
+  // == 2026-12-11 追加（验收者 vf-275 实测指出：提示会被瞬间覆盖）==
+  //
+  // 空白卷提示原来写在 job.message 里，但 _run 紧接着就用「正在批阅第 N 份」
+  // 覆盖了它，而这里每 550ms 才轮询一次 —— 老师**根本看不到**。
+  //
+  // 现在后端把它放在独立的 job.note 上（不随状态更新被覆盖），
+  // 这里单独显示：它和 message 并列，不抢 message 的位置。
+  const noteEl = $('#rpaJobNote');
+  if (noteEl) {
+    const note = (job.note || '').trim();
+    noteEl.hidden = !note;
+    if (note) noteEl.textContent = note;
+  }
   if (!job.running && previous?.running && !rpa.summary && !complete && job.message) toast(job.message);
   const trialState = {
     submitted: '上一份答卷已发出提交',
@@ -3084,9 +3651,36 @@ function bindModelSettings() {
       showProfile();
       modal.classList.add('show');
       selector.focus();
+      refreshConcurrencyHint();
     } catch (e) { toast('读取模型设置失败：' + e.message); }
   };
   selector.onchange = showProfile;
+  // 并发数由内嵌 Hub 的真实容量决定：超出部分只会被 Hub 拒掉，批量阅卷会失败。
+  async function refreshConcurrencyHint() {
+    const hint = $('#s-conc-hint');
+    if (!hint) return;
+    hint.textContent = '正在读取可用并发…';
+    try {
+      const info = await api('/api/hub/concurrency');
+      if (info.source !== 'hub') {
+        hint.textContent = '当前无法确定可用并发（' + (info.error || '网关不可用') + '），批量阅卷按 1 路进行。';
+        return;
+      }
+      // 一根账号、一把 Key 都没有：还没扫码接入，容量为 0 只是“没配”，不是“只有 1 路”。
+      if (info.unauthorized) {
+        hint.textContent = '尚未接入模型：点「扫码接入」后会按账号实际能力自动设置并发。';
+        return;
+      }
+      const detail = `Key 上限 ${info.key_limit} 路、账号可用 ${info.account_capacity} 路`;
+      if (info.mismatch) {
+        hint.textContent = `当前填写的 ${info.configured} 路超出可用范围（${detail}），批量阅卷会自动收敛到 ${info.effective} 路。`;
+      } else {
+        hint.textContent = `可用 ${info.effective} 路（${detail}）。`;
+      }
+    } catch (e) {
+      hint.textContent = '';
+    }
+  }
   $('#btnCloseSettings').onclick = () => {
     clearModelTest();
     modal.classList.remove('show');
@@ -3161,6 +3755,15 @@ function bindScanAuth(clearModelTest) {
       select.replaceChildren(...models.map(name => new Option(name)));
       pick.style.display = '';
       confirm.style.display = '';
+      // 后端按「只保留最新账号」清理了旧账号时，界面上说一句，免得用户以为账号丢了
+      const prune = result.account_prune || {};
+      if ((prune.removed || []).length) {
+        const names = prune.removed.map((a) => a.name || ('#' + a.id)).join('、');
+        toast(`已按「只保留最新账号」删除旧账号：${names}`);
+      } else if ((prune.disabled || []).length) {
+        const names = prune.disabled.map((a) => a.name || ('#' + a.id)).join('、');
+        toast(`旧账号已停用：${names}`);
+      }
       confirm.onclick = () => {
         const model = select.value;
         $('#s-base').value = pending.base_url;
@@ -3412,8 +4015,34 @@ function bindGlobal() {
   bindSubscoreEditor();
   $('#btnRetryFailed').onclick = () => startGrade(true);
   $('#btnCancel').onclick = async () => {
-    await api(`/api/projects/${S.project.id}/cancel`, { method: 'POST' });
-    toast('已请求停止');
+    // == 停止批阅 ==
+    // 后端是「协作式停止」：置一个取消标记，正在跑的题目跑完当前这道才停，
+    // 所以点完不会立刻停。这里给出明确反馈，避免用户以为没生效而重复点。
+    const btn = $('#btnCancel');
+    btn.disabled = true;
+    try {
+      await api(`/api/projects/${S.project.id}/cancel`, { method: 'POST' });
+      toast('已请求停止，正在结束当前这道题…');
+      // 轮询几次，看到真的停了再恢复按钮
+      for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        try {
+          const st = await api(`/api/projects/${S.project.id}/job`);
+          const job = st.job || st;
+          if (!job.running) {
+            toast('已停止');
+            setBusy(false);
+            await loadResults();
+            return;
+          }
+        } catch (e) { /* 忽略单次查询失败 */ }
+      }
+      toast('停止请求已发出，但任务仍在收尾，可稍后点「刷新数据」查看');
+    } catch (e) {
+      toast('停止失败：' + e.message);
+    } finally {
+      btn.disabled = false;
+    }
   };
   $('#btnRefresh').onclick = loadResults;
 
@@ -3433,6 +4062,7 @@ async function boot() {
   bindGlobal();
   bindRubricChat();
   bindImageRules();
+  bindAnswerTools();
   bindBubble();
   bindEditor();
   bindCanvas();

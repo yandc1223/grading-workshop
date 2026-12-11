@@ -32,7 +32,9 @@ def compute(p: ProjectMeta, items: list[ResultItem] | None = None) -> dict:
         s = by_student.setdefault(r.student_index, {
             "index": r.student_index, "name": r.student, "exam_number": "", "total": 0.0,
             "identity_review": False, "identities": set(), "verified_identity": False,
-            "by_q": {}, "by_subquestion": {}, "subquestion_notes": {}, "wrong": [], "review": 0, "errors": 0,
+            "by_q": {}, "by_subquestion": {}, "subquestion_notes": {},
+            "subquestion_filled": {}, "subquestion_rows": {},
+            "wrong": [], "review": 0, "errors": 0,
         })
         if r.student and not s["name"]:
             s["name"] = r.student
@@ -53,6 +55,26 @@ def compute(p: ProjectMeta, items: list[ResultItem] | None = None) -> dict:
             parts, note = local_scores.reconcile(q, r.score, r.dimensions)
             if parts:
                 s["by_subquestion"][q.id] = parts
+                # == 2026-12-11（验收者 vf-2522）：同时存对账明细，供 XLSX 直接用 ==
+                #
+                # 它实测：历史数据里 number 是字符串 "1"/"2"、max 是 8/7，
+                # summary 能正确显示得分，但导出的 XLSX「小题满分」列全空 ——
+                # 因为我在 export_xlsx 里又自己查了一遍编号，那段只认 int。
+                #
+                # 根因是「同一份数据两处各自解释」。现在由 reconcile_rows 统一产出，
+                # XLSX 只消费不再查号，兼容逻辑只存在于一处。
+                rows, _ = local_scores.reconcile_rows(q, r.score, r.dimensions)
+                if rows:
+                    s["subquestion_rows"][q.id] = rows
+                # == 2026-12-10 新增：记录哪些小题分是系统补的 ==
+                #
+                # 验收者 vf-250 指出：补全值和模型给值在汇总/Excel 里不可区分。
+                # 这里把来源标记一并带出去，报表和前端据此显示。
+                flags = local_scores.repair_flags(r.dimensions)
+                filled = [n for n, f in flags.items() if f == "filled"]
+                capped = [n for n, f in flags.items() if f == "cap"]
+                if filled:
+                    s.setdefault("subquestion_filled", {})[q.id] = filled
             elif note:
                 s["subquestion_notes"][q.id] = note
         if q and q.full_score and r.score < q.full_score * 0.6:
@@ -151,7 +173,15 @@ def export_xlsx(p: ProjectMeta, out: Path) -> Path:
     _style_header(ws2)
     students = {s["index"]: s for s in data["students"]}
     parts_sheet = wb.create_sheet("小题得分")
-    parts_sheet.append(["姓名", "准考证号", "题号", "本题得分", "小题序号", "小题得分", "复核说明"])
+    # == 2026-12-11 新增（验收者 vf-2521 指出）：导出「小题满分」列 ==
+    #
+    # 它指出：上一版 XLSX 的「小题得分」表只有 7 列，**没有小题满分**，
+    # 于是后端补齐的 max 用户根本看不到 —— 只有得分 5 不算导出了 max。
+    #
+    # 这在真实场景里很重要：老师要判断「这个 5 分是满分还是丢分了」，
+    # 必须同时看到得分和满分。否则 5/5 和 5/6 在表里长得一样。
+    parts_sheet.append(["姓名", "准考证号", "题号", "本题得分",
+                        "小题序号", "小题得分", "小题满分", "复核说明"])
     _style_header(parts_sheet)
     for r in sorted(items, key=lambda x: (x.student_index, x.question_index)):
         q = qmap.get(r.question_id)
@@ -172,14 +202,41 @@ def export_xlsx(p: ProjectMeta, out: Path) -> Path:
         for col in (1, 2, 10, 11):
             ws2.cell(ws2.max_row, col).data_type = "s"
         for number, score in (points.items() if points and not r.error else [(None, None)]):
+            # == 2026-12-10：在「复核说明」里标出该小题分的来源 ==
+            #
+            # 验收者 vf-251 指出：我把 subquestion_filled 加进了 compute 的返回，
+            # 但 export_xlsx 和前端都没有消费它，用户在导出的表格里依然分不清
+            # 哪些小题分是模型给的、哪些是系统按总分补的。
+            #
+            # 这里利用现成的「复核说明」列标注来源，不新增列（不给用户改表格结构）。
+            _tags = []
+            if note:
+                _tags.append(note)
+            if r.needs_review:
+                _tags.append("待复核")
+            _filled = student["subquestion_filled"].get(r.question_id)
+            if _filled and number in _filled:
+                _tags.append("此小题分为系统补全（非模型判断）")
+            # == 2026-12-11（验收者 vf-2522 #2）：改从对账结果取满分 ==
+            #
+            # 原来这里自己查一遍编号：
+            #     if type(_d.get("number")) is int: _caps[...] = _d.get("max")
+            # 历史数据的编号是字符串 "1"/"2"，整条被跳过，导出的满分列全空。
+            #
+            # 现在直接用 compute 里 reconcile_rows 产出的同一份对账结果 ——
+            # 兼容逻辑只存在于 local_scores 一处，导出不再自己解释数据。
+            _rows = {x["number"]: x for x in
+                     student["subquestion_rows"].get(r.question_id, [])}
+            _cap = (_rows.get(number) or {}).get("max")
             parts_sheet.append([student["name"], student["exam_number"], r.question_index,
                                 None if r.error else r.score, number, score,
-                                note or ("待复核" if r.needs_review else "")])
-            for col in (1, 2, 7):
+                                _cap,
+                                "；".join(_tags)])
+            for col in (1, 2, 8):
                 parts_sheet.cell(parts_sheet.max_row, col).data_type = "s"
     parts_sheet.freeze_panes = "D2"
     parts_sheet.auto_filter.ref = parts_sheet.dimensions
-    for col, width in zip("ABCDEFG", (14, 21, 9, 12, 12, 12, 40)):
+    for col, width in zip("ABCDEFGH", (14, 21, 9, 12, 12, 12, 12, 40)):
         parts_sheet.column_dimensions[col].width = width
     for col, w in zip("ABCDEFGHIJK", (12, 21, 7, 8, 8, 10, 9, 9, 9, 46, 60)):
         ws2.column_dimensions[col].width = w

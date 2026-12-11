@@ -57,6 +57,9 @@
             <div class="local-paper-actions">
               <button class="sm outline" id="btnPairCards" type="button" disabled>答题卡分组</button>
               <button class="sm emphasis" id="btnDetectCard" type="button" disabled>自动识别答题区域</button>
+              <button class="sm outline" id="btnUploadExam" type="button" disabled title="上传完整试卷（PDF / Word / 图片），供 AI 生成答案">① 上传试卷</button>
+              <button class="sm outline" id="btnUploadAnswers" type="button" disabled title="上传答案（PDF / Word / 图片），直接写入参考答案与评分规则">② 上传答案并写入评分规则</button>
+              <button class="sm emphasis" id="btnAiAnswers" type="button" disabled title="依据已上传的试卷推导答案并写入评分规则（不处理选择题）">③ AI生成答案并写入评分规则</button>
             </div>
           </div>
           <div class="canvas-tools">
@@ -92,6 +95,10 @@
               <div class="field"><label for="f-grade">年级</label><select id="f-grade"></select></div>
               <div class="field"><label for="f-subject">科目</label><select id="f-subject" data-choice="subject"></select></div>
               <div class="field"><label for="f-type">题型</label><select id="f-type" data-choice="type"></select></div>
+              <!-- 题号移到主区域（2026-12-09）：原来它折在「题干和参考答案」里，
+                   用户根本看不到，以为是「无法设置题号」。
+                   题号很重要——批阅时要和卷面印刷的题号比对，填错会判成定位错误。 -->
+              <div class="field"><label for="f-index">题号</label><input id="f-index" type="number" min="1" step="1"></div>
               <div class="field"><label for="f-sub">小题数</label>
                 <div class="score-stepper">
                   <input id="f-sub" type="number" min="1" step="1">
@@ -125,7 +132,6 @@
             <details class="details-block" id="advancedQuestion">
               <summary>题干和参考答案</summary>
               <div class="row">
-                <div class="field"><label for="f-index">题号</label><input id="f-index" type="number" min="1" step="1"></div>
                 <div class="field"><label for="f-title">题目标题</label><input id="f-title"></div>
               </div>
               <div class="field"><label for="f-prompt">题干</label><textarea id="f-prompt" placeholder="粘贴原题题干"></textarea></div>
@@ -153,12 +159,19 @@
 
             <section class="grading-section" aria-labelledby="regionTitle">
               <div class="panel-title"><h2 id="regionTitle"><span class="tool-icon icon-crop" aria-hidden="true"></span>区域选择</h2></div>
-              <label class="rpa-check"><input id="localAutoLayout" type="checkbox"> 逐份定位作答区并识别考生信息</label>
-              <p class="hint" id="localAutoLayoutHint" hidden>会将整页照片发给所选视觉模型读取考生信息。</p>
+              <!-- 2026-12-11：按用户要求移除了逐份定位开关，作答区只由「框选答案区域」确定 -->
+              <label class="rpa-check"><input id="localIdentifyStudent" type="checkbox" checked> 识别考生信息</label>
+              <p class="hint" id="localIdentifyStudentHint">会读取考生姓名与准考证号，用于成绩统计。</p>
               <div class="rule-actions">
                 <button class="outline" id="btnRegion" aria-pressed="false">框选答案区域</button>
+                <button class="sm emphasis" id="btnRegionDone" hidden>完成框选</button>
                 <button class="sm" id="btnClearRegion" disabled>清除</button>
               </div>
+              <!-- 框选模式说明（2026-12-09）：
+                   点「框选答案区域」进入框选模式后，可以一直拖、一直加框，
+                   一题跨左右页或同页分多处作答都能全部框进去，
+                   框完点「完成框选」结束。 -->
+              <p class="hint" id="regionCtrlHint">进入框选后可连续拖出多块区域（一题跨页或分多处作答都适用），全部框完点「完成框选」。</p>
             </section>
             <section class="grading-section grading-actions" aria-labelledby="gradingTitle">
               <div class="panel-title">
@@ -167,7 +180,7 @@
               </div>
               <button class="primary" id="btnTrial">试运行当前页</button>
               <button class="commit" id="btnGrade">开始批量自动阅卷</button>
-              <button class="danger" id="btnCancel" hidden>停止批量阅卷</button>
+              <button class="danger" id="btnCancel">停止批量阅卷</button>
             </section>
           </div>
         </div>
@@ -301,6 +314,9 @@
                 <div class="rpa-job rpa-run-status" id="rpaJob" hidden>
                   <div class="rpa-job-heading"><span id="rpaJobTitle">批量进度</span><b id="rpaCount"></b></div>
                   <div id="rpaJobMessage" role="status"></div>
+                  <!-- 2026-12-11：空白卷等一次性提示放这里。
+                       message 会被「正在批阅第 N 份」覆盖，note 不会。 -->
+                  <div class="rpa-job-note" id="rpaJobNote" role="status" hidden></div>
                   <div class="rpa-progress" id="rpaProgress" role="progressbar" aria-label="批量已确认份数" aria-valuemin="0" hidden><i class="rpa-progress-fill" id="rpaProgressFill"></i></div>
                   <div class="hint" id="rpaJobDetail"></div>
                   <button type="button" class="sm outline" id="btnRpaBack" hidden>返回题目设置</button>
@@ -457,6 +473,13 @@
   <div class="field bubble-key">
     <textarea aria-label="标准答案" data-bubble="answer_key" maxlength="2000" spellcheck="false" placeholder="可填 A, B, AB, CD，也可粘贴表格：一行题号，下一行填对应答案。"></textarea>
   </div>
+  <!-- 区间粘贴入口（2026-12-07）：30 道选择题逐字敲太慢且易错位。
+       支持「1-10: ABDBABDACB」格式，由服务端做确定性解析，
+       先显示校验表（缺失/重复/越界/非法选项），确认后才写入。 -->
+  <div class="bubble-batch" style="margin:8px 0;display:flex;align-items:center;gap:8px;">
+    <button type="button" class="sm outline" data-bubble-action="paste-range">按区间批量粘贴答案…</button>
+    <span class="hint">例如 1-10: ABDBABDACB</span>
+  </div>
   <label class="field bubble-weights"><span>每小题分值（可选）</span>
     <input data-bubble="weights" maxlength="2000" placeholder="例如 1, 1, 2, 2；留空时平分满分">
   </label>
@@ -485,6 +508,8 @@
     <div class="dialog-body">
       <p id="cardLayoutHelp">先识别当前这份答题卡。启用后会把每份答题卡的整页图片发给所选视觉模型，包括姓名和准考证号。</p>
       <p class="hint" id="cardLayoutStatus" role="status"></p>
+      <!-- 核对横幅：识别完成后显示「框选区域可能不准，请核对」 -->
+      <div id="cardLayoutBanner" class="review-banner" role="alert" hidden></div>
       <div id="cardLayoutReview" hidden>
         <p class="hint">勾选要使用的作答区，确认印刷题号、题型、小题数和满分，再为各题填写评分规则。</p>
         <figure id="cardLayoutPreview" class="card-layout-preview" hidden>
@@ -493,7 +518,8 @@
         </figure>
         <div id="cardLayoutRows"></div>
       </div>
-      <div class="dialog-foot"><button type="button" id="btnCardScan" class="primary">识别当前样卷</button><button type="submit" id="btnCardApply" class="primary" hidden>应用并启用逐份识别</button></div>
+      <div class="dialog-foot"><button type="button" id="btnCardScan" class="primary">识别当前样卷</button>
+        <button type="submit" id="btnCardApply" class="primary" hidden>保存作答区和题目信息</button></div>
     </div>
   </form>
 </dialog>
@@ -581,6 +607,21 @@
 <dialog class="dialog" id="imageRulesDialog" aria-labelledby="imageRulesTitle">
   <div class="dialog-title"><h2 id="imageRulesTitle">截图导入</h2><button type="button" class="dialog-close" id="imageClose" aria-label="关闭">×</button></div>
   <div class="dialog-body">
+    <section id="aiSplitView" class="ai-split-view" hidden aria-label="AI 识别拆分结果">
+      <div class="ai-split-head">
+        <strong>AI 已拆分的该题内容</strong>
+        <span class="hint" id="aiSplitSource"></span>
+      </div>
+      <div class="field">
+        <label for="aiSplitPrompt">题干</label>
+        <textarea id="aiSplitPrompt" rows="4" readonly placeholder="（试卷里未提取到题干）"></textarea>
+      </div>
+      <div class="field">
+        <label for="aiSplitRef">参考答案</label>
+        <textarea id="aiSplitRef" rows="4" readonly placeholder="（尚无参考答案）"></textarea>
+      </div>
+      <p class="hint" id="aiSplitHint">以上内容来自上传的完整试卷/答案，只读。若需修改请直接编辑右侧的题干与参考答案。</p>
+    </section>
     <section class="material-card" data-role="prompt" aria-label="题干" tabindex="0">
       <div class="material-title"><strong>题干</strong><span class="material-state" role="status"></span></div>
       <div class="material-thumbs"></div>
@@ -680,9 +721,10 @@
       <div class="field"><label for="s-key">API Key</label><input id="s-key" type="password" placeholder="本地填 local 即可"></div>
     </div>
     <div class="row">
-      <div class="field"><label for="s-conc">并发数</label><input id="s-conc" type="number" min="1" max="8" value="2"></div>
+      <div class="field"><label for="s-conc">并发数</label><input id="s-conc" type="number" min="1" max="32" value="24"></div>
       <div class="field"><label for="s-timeout">超时（秒）</label><input id="s-timeout" type="number" min="1" value="180"></div>
     </div>
+    <p class="hint" id="s-conc-hint" role="status"></p>
     <div class="row">
       <div class="field"><label for="s-dpi">渲染精度 DPI</label><input id="s-dpi" type="number" min="1" value="200"></div>
       <div class="field"><label for="s-maxtok">输出上限（tokens）</label><input id="s-maxtok" type="number" min="1" value="4096"></div>
@@ -719,6 +761,7 @@
 </div>
 
 <script src="image-rules.js"></script>
+<script src="answer-tools.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

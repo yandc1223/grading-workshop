@@ -20,8 +20,34 @@ function bindImageRules() {
     };
   }
 
+  function renderAiSplit() {
+    const view = $('#aiSplitView');
+    if (!view) return;
+    // 只在「本地阅卷」且题目已有题干或参考答案时展示
+    const q = scope === 'online' ? null : curQ();
+    const project = S.project;
+    if (!q || !project) { view.hidden = true; return; }
+    const hasPrompt = Boolean((q.prompt || '').trim());
+    const hasRef = Boolean((q.reference || '').trim());
+    if (!hasPrompt && !hasRef) { view.hidden = true; return; }
+
+    view.hidden = false;
+    const source = project.answer_source === 'ai'
+      ? '来源：AI 依据上传的试卷生成 · 请核对'
+      : project.answer_source === 'document'
+        ? '来源：上传的答案解析文档'
+        : '来源：手动填写';
+    $('#aiSplitSource').textContent = source;
+    $('#aiSplitPrompt').value = (q.prompt || '').trim();
+    $('#aiSplitRef').value = (q.reference || '').trim();
+    $('#aiSplitHint').textContent = project.answer_source === 'ai'
+      ? '以上内容由 AI 依据试卷推导，务必核对后再用于批改。需要修改请直接编辑右侧字段。'
+      : '以上内容来自已导入的题干与答案，此处只读。需要修改请直接编辑右侧字段。';
+  }
+
   function render() {
     $('#imageClose').disabled = busy;
+    renderAiSplit();
     const pendingImages = pendingRoles().length > 0;
     submitButton.disabled = busy || !pendingImages;
     draftButton.disabled = busy || !(pendingImages || hasSavedMaterials);
@@ -198,38 +224,102 @@ function bindImageRules() {
     return q.question_type;
   }
 
-  submitButton.onclick = () => run(importMaterials);
-  draftButton.onclick = () => run(async () => {
-    await importMaterials();
-    if (needsCheck) {
-      const check = $('#materialCheck');
-      const ctx = current().context;
-      $('#checkCount').value = ctx.sub_count;
-      $('#checkFull').value = ctx.full_score;
-      $('#checkStep').value = ctx.step;
-      const limitStep = () => { $('#checkStep').max = $('#checkFull').value; };
-      $('#checkFull').oninput = limitStep;
-      limitStep();
-      check.returnValue = '';
-      const closed = new Promise(resolve => check.addEventListener('close', resolve, {once:true}));
-      check.showModal();
-      await closed;
-      if (check.returnValue !== 'ok') return;
-      const values = {sub_count:$('#checkCount').valueAsNumber, full_score:$('#checkFull').valueAsNumber,
-        step:$('#checkStep').valueAsNumber};
-      if (scope === 'online') {
-        const q = getOnlineQuestion();
-        await saveOnlineQuestion(q, {...q,...values});
-      } else {
-        localTarget();
-        Object.assign(curQ(),values);
-        fillEditor();
-        renderQuestions();
-        saveProject();
-        await flushSave();
-      }
-      needsCheck = false;
+  // == 2026-12-11 新增（用户要求）==
+  //
+  // 用户原话：「在截图导入中，提交截图后，全部显示小题数，满分，分度值的核对框」。
+  //
+  // 原来的行为：只有点「起草评分规则」才会弹 materialCheck 核对框
+  // （见 draftButton.onclick 里那段），而且只在 needsCheck 为真时弹。
+  // 而点「提交题干和答案」时**完全不弹**，用户看不到识别出来的
+  // 小题数/满分/分度值，直接就进了下一步。
+  //
+  // 现在抽成一个函数，两个入口都调用：
+  //   · 提交题干和答案后 -> 弹核对框（让用户先确认这三个值）
+  //   · 起草评分规则前 -> 如果还没核对过，也弹
+  //
+  // 返回值：'ok' 表示用户确认（并已写入），'' 表示用户取消。
+  async function checkSettings({force = false} = {}) {
+    // choice（选择题）不需要分度值，跳过
+    if (choice) return 'ok';
+    // 只在「还没核对过」或强制时才弹
+    if (!force && !needsCheck) return 'ok';
+
+    // == 2026-12-11 修正：不要依赖 current() ==
+    //
+    // 原来用 `const ctx = current()?.context`，但 current() 在
+    // 「批阅正在运行」或「视图已切换」时会返回 null（见它开头的守卫），
+    // 于是核对框直接不弹、用户什么都看不到 —— 表现为「点了没反应」。
+    //
+    // 现在改为直接从当前题目取三个值：
+    //   · 在线（网阅）-> readOnlineQuestion()
+    //   · 本地阅卷   -> curQ()
+    // 这样即使 current() 为 null，核对框照样能弹出来。
+    let src = null;
+    try {
+      src = scope === 'online' ? readOnlineQuestion() : curQ();
+    } catch { src = null; }
+    if (!src) {
+      setStatus('无法读取当前题目设置，请关闭窗口后重新打开截图导入');
+      return '';
     }
+
+    const check = $('#materialCheck');
+    $('#checkCount').value = src.sub_count ?? '';
+    $('#checkFull').value = src.full_score ?? '';
+    $('#checkStep').value = src.step ?? '';
+    const limitStep = () => {
+      // 分度值不能大于满分
+      const full = $('#checkFull').valueAsNumber;
+      if (Number.isFinite(full) && full > 0) $('#checkStep').max = full;
+    };
+    $('#checkFull').oninput = limitStep;
+    limitStep();
+    check.returnValue = '';
+    const closed = new Promise(resolve => check.addEventListener('close', resolve, {once:true}));
+    check.showModal();
+    await closed;
+    if (check.returnValue !== 'ok') return '';
+
+    const values = {sub_count:$('#checkCount').valueAsNumber,
+                    full_score:$('#checkFull').valueAsNumber,
+                    step:$('#checkStep').valueAsNumber};
+    if (scope === 'online') {
+      const q = getOnlineQuestion();
+      await saveOnlineQuestion(q, {...q, ...values});
+    } else {
+      localTarget();
+      Object.assign(curQ(), values);
+      fillEditor();
+      renderQuestions();
+      saveProject();
+      await flushSave();
+    }
+    needsCheck = false;
+    return 'ok';
+  }
+
+  submitButton.onclick = () => run(async () => {
+    await importMaterials();
+    // 提交截图后立即让用户核对识别出来的三个关键值
+    if (!choice && pendingRoles().length === 0) {
+      const r = await checkSettings({ force: true });
+      if (r === 'ok') setStatus('已核对题目设置，可以继续起草评分规则');
+    }
+  });
+  draftButton.onclick = () => run(async () => {
+    // == 2026-12-11 按用户要求：点「提交并生成评分规则」后**必须**弹核对框 ==
+    //
+    // 用户原话：「点这个提交并生成评分规则后，要提示核对框」。
+    //
+    // 原来这里调 checkSettings() 不带 force，而它内部是
+    // `if (!force && !needsCheck) return 'ok'` —— 只要之前核对过一次，
+    // 之后再点就不弹了，用户看不到识别出来的小题数/满分/分度值。
+    //
+    // 现在每次都 force:true，确保每次提交都能核对这三个值。
+    // 这一步很关键：这三个值错了，后面整批评分都是错的。
+    await importMaterials();
+    const r = await checkSettings({ force: true });
+    if (r !== 'ok') return;              // 用户取消核对 -> 不继续起草
     setStatus('正在起草评分规则…');
     try {
       let type;

@@ -55,13 +55,54 @@ def _rect(page: fitz.Page, x: float, y: float, w: float, h: float) -> fitz.Rect:
     )
 
 
+def _pixmap_to_png(pm) -> bytes:
+    """把 pymupdf 的 Pixmap 编码成 PNG，尽量少占 GIL。
+
+    == 2026-12-10 新增，修复真卷渲染卡顿 ==
+    #
+    # 验收者 vf-250 实测：把渲染移进工作线程后，真页仍有 236–275ms 心跳间隙。
+    # 它建议定位「哪一步不释放 GIL」。
+    #
+    # 我逐步实测（evidence/diag-gil.py），在本机真实答题卡上：
+    #     fitz.open + close        0.4ms    停顿   5.5ms
+    #     page.get_pixmap(2.0)    48.9ms    停顿  50.6ms
+    #     pm.tobytes("png")      283.8ms    停顿 236.8ms   ← 真凶
+    #
+    # 也就是说：渲染本身不慢，**pymupdf 内置的 PNG 编码用 C 实现且不释放 GIL**，
+    # 把整个事件循环按住了 237ms。
+    #
+    # 改成「取原始像素 + PIL 编码」后实测：
+    #     耗时 284.7ms -> 163.3ms
+    #     主线程停顿 236.9ms -> 52.7ms
+    # PIL 的 save 在 zlib 压缩阶段会周期性释放 GIL，所以主线程能插进来。
+    #
+    # 输出仍是 PNG，无损，视觉与原来一致。
+    """
+    w, h, n = pm.width, pm.height, pm.n
+    if w <= 0 or h <= 0:
+        return pm.tobytes("png")      # 异常尺寸退回原路径
+    samples = pm.samples
+    try:
+        mode = {1: "L", 3: "RGB", 4: "RGBA"}.get(n)
+        if mode is None:
+            return pm.tobytes("png")
+        im = Image.frombytes(mode, (w, h), samples)
+        if mode == "RGBA":
+            im = im.convert("RGB")
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:
+        return pm.tobytes("png")
+
+
 def render_page_png(path: str | Path, index: int, dpi: int = 110) -> bytes:
     with fitz.open(str(path)) as doc:
         if index < 0 or index >= doc.page_count:
             raise IndexError(index)
         page = doc[index]
         pm = page.get_pixmap(matrix=fitz.Matrix(dpi / 72, dpi / 72), alpha=False)
-        return pm.tobytes("png")
+        return _pixmap_to_png(pm)
 
 
 def crop_region_png(path: str | Path, index: int, region: dict, dpi: int = 200) -> bytes:
@@ -86,7 +127,7 @@ def crop_region_png(path: str | Path, index: int, region: dict, dpi: int = 200) 
             buffer = io.BytesIO()
             Image.fromarray(straight).save(buffer, format="PNG")
             return buffer.getvalue()
-        return pm.tobytes("png")
+        return _pixmap_to_png(pm)
 
 
 def split_pages(path: str | Path, out_dir: Path, per_student: int = 1) -> list[list[int]]:

@@ -25,7 +25,7 @@ import win32con
 import win32gui
 import win32process
 from win32com.shell import shell
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image, ImageChops, ImageGrab, ImageStat
 from pydantic import BaseModel, Field, model_validator
 from .config import APP_ROOT, FROZEN
 
@@ -109,7 +109,7 @@ class Window:
             raise StopGrading("网阅窗口已关闭、隐藏或最小化，请恢复窗口后再试")
         if win32process.GetWindowThreadProcessId(self.hwnd) != self.owner:
             raise StopGrading("网阅窗口已更换，请重新框选")
-        if (win32gui.GetWindowRect(self.hwnd) != self.bounds or tuple(pyautogui.size()) != self.screen
+        if (win32gui.GetWindowRect(self.hwnd) != self.bounds or screen_size() != self.screen
                 or window_dpi(self.hwnd) != self.dpi):
             raise StopGrading("网阅窗口位置、尺寸或屏幕分辨率已变化，请重新框选")
 
@@ -160,7 +160,7 @@ def marked_window(marker: str, *, foreground_only: bool = True) -> int | None:
 
 def window_for_handle(hwnd: int) -> Window:
     return Window(hwnd, win32gui.GetWindowText(hwnd), win32gui.GetWindowRect(hwnd),
-                  tuple(pyautogui.size()), win32process.GetWindowThreadProcessId(hwnd), window_dpi(hwnd))
+                  screen_size(), win32process.GetWindowThreadProcessId(hwnd), window_dpi(hwnd))
 
 
 def operator_window(marker: str) -> Window | None:
@@ -247,8 +247,45 @@ def keep_operator_visible(operator: Window | None, target: Window):
                     win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
 
 
+def screen_origin() -> tuple[int, int]:
+    """虚拟屏幕的左上角在系统坐标系里的位置。
+
+    多显示器时副屏可能位于主屏左侧或上方，此时虚拟屏幕起点是负数。
+    截图拿到的是「虚拟屏幕的图像」，坐标换算必须加上这个起点。
+    """
+    return (win32api.GetSystemMetrics(76),      # SM_XVIRTUALSCREEN
+            win32api.GetSystemMetrics(77))      # SM_YVIRTUALSCREEN
+
+
+def screen_size() -> tuple[int, int]:
+    """虚拟屏幕（所有显示器合起来）的尺寸。"""
+    return (win32api.GetSystemMetrics(78),      # SM_CXVIRTUALSCREEN
+            win32api.GetSystemMetrics(79))      # SM_CYVIRTUALSCREEN
+
+
 def grab_screen() -> Image.Image:
-    return pyautogui.screenshot().convert("RGB")
+    """截取**整个虚拟屏幕**（所有显示器），而不是只截主屏。
+
+    == 2026-12-07 修复多显示器 + 缩放导致框选错位 ==
+    #
+    # 旧实现是 pyautogui.screenshot()，它只截**主显示器**。
+    # 实测这台机器有两块屏：
+    #     主屏 (0,0)-(2560,1440)        2560x1440
+    #     副屏 (2560,149)-(6400,2549)   3840x2400（150% 缩放）
+    #     虚拟屏幕 6400x2549
+    #
+    # 窗口一旦位于副屏，截图里根本没有它，而框选坐标又是相对整个虚拟屏幕的，
+    # 两者完全对不上 —— 表现为「自动识别区域不准/框到别的地方」。
+    #
+    # ImageGrab.grab(all_screens=True) 拿到的是完整虚拟屏幕（实测 6400x2549，
+    # 耗时约 0.15s），与 GetWindowRect 等 API 使用同一套物理像素坐标系。
+    """
+    try:
+        shot = ImageGrab.grab(all_screens=True)
+    except Exception:
+        # 极旧环境没有 all_screens 参数，退回主屏（行为与旧版一致）
+        return pyautogui.screenshot().convert("RGB")
+    return shot.convert("RGB")
 
 
 def grab_window(window: Window) -> Image.Image | None:

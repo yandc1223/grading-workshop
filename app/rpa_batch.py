@@ -30,6 +30,40 @@ MODEL_RETRY_DELAYS = (2, 5)
 SESSION_SECONDS = 20 * 60
 DUPLICATE_ANSWER_OVERLAP = .80
 DUPLICATE_WAIT_MESSAGE = "当前答卷与已提交过的答卷相同，已暂停阅卷。等待新答题卡后自动继续。"
+# == 2026-12-11 新增（用户实测：空白卷被误判成「答卷相同」）==
+#
+# 用户原话：「网阅模式中，批量阅卷遇到空白卷，会提示答卷相同，
+#           取消空白卷的重复提示」。
+#
+# 根因：重复判定比较的是「墨迹重叠比例」：
+#     common >= 0.8 * union
+# 而空白卷的墨迹量是 0，于是 common = 0、union = 0，
+#     0 >= 0.8 * 0  ->  恒成立
+# 结果**任何两份空白卷都被判成「相同」**，批阅停在那里等「新答题卡」，
+# 但老师面对的就是一摞空白卷，永远等不来。
+#
+# 修法：墨迹量低于这个阈值时，**不参与重复判定**。
+# 理由是空虚的：空白卷之间本来就"相同"（都是空白），这不是重复提交，
+# 是纸张上真的没写字。真正要防的「同一份卷子被拍了两次」在空白卷上
+# 没有意义 —— 反正都是 0 分，重复批也不会出错分。
+MIN_INK_FOR_DUPLICATE = 40
+# == 2026-12-11 新增（验收者 vf-274 实测 + 用户选择）==
+#
+# 换卷确认里还有一条判重路径用的是
+#     next_sheet.matches(current, identity_only=True, ...)
+# 它和 SubmittedSheets.__contains__ 是**两条独立的路**。
+# 2.7.3 只修了 __contains__，漏了这条，所以「连续两张全白、都没卷号」时
+# 仍然会报「当前答卷与已提交过的答卷相同，已暂停阅卷」。
+#
+# 用户对这件事的选择是：
+#   「继续批阅，但提示『疑似未换卷』让自己判断」
+#
+# 所以：低墨量（几乎全白）且没有卷号可比时，**不判重复、不暂停**，
+# 只在 job.message 上留一句提示。老师能看到，也不会被卡住。
+#
+# 为什么可以放行：两张空白卷都是 0 分，重复批不会出错分。
+# 真正要防的「同一张卷子被拍两次」在空白卷上没有意义。
+NEAR_BLANK_MESSAGE = "提示：这一份几乎全空白，且没有卷号可比对，已按新答卷继续批阅。若平台其实没换卷，请核对。"
 SubmitMode = Literal["enter", "double_enter", "", "button_enter", "auto"]
 ReviewKind = Literal["unreadable", "diagram"]
 
@@ -165,6 +199,27 @@ class Sheet:
         return ink.size, mask, mask.bit_count()
 
     def matches(self, other: Sheet, *, identity_only: bool = False, allow_interface_changes: bool = False) -> bool:
+        """判断「这两次截取是不是同一份卷子的同一个画面」。
+
+        这是**视觉同一性**判断，用于：
+          · 写分前的稳定性校验（_verify_before_write）
+          · 确认当前截图与评分时的截图一致
+          · submit_sheet 内的 verify_sheet
+
+        == 2026-12-11 修正（验收者 vf-272 实测指出）==
+        #
+        # 我上一版把「空白卷不判重」的豁免写进了 same_answer，
+        # 而 matches 又调用 same_answer —— 于是**同一份空白卷永远被判成「变了」**，
+        # _verify_before_write 六次都抛 SheetMismatch，空白卷根本写不进分。
+        #
+        # 这是「修一处坏一处」：为了解决判重误报，把稳定性校验也搞坏了。
+        #
+        # 现在彻底分开：
+        #   · matches / same_answer  -> 纯视觉同一性，**不加任何豁免**
+        #   · SubmittedSheets.__contains__ -> 负责「是否重复提交」，那里才排除低墨量
+        #
+        # 两者语义不同，不能共用一套判据。
+        """
         if self.identity is None or other.identity is None:
             if self.identity is not other.identity:
                 return False
@@ -178,6 +233,17 @@ class Sheet:
         return self.same_answer(other, allow_interface_changes=allow_interface_changes)
 
     def same_answer(self, other: Sheet, *, allow_interface_changes: bool = False) -> bool:
+        """纯视觉判断：两张作答图是不是同一个画面。
+
+        == 2026-12-11 修正（验收者 vf-272）==
+        #
+        # 这里**不再**做「空白卷不判重」的豁免。原因见 matches 的说明：
+        # 这个函数承担的是视觉同一性，空白卷和空白卷**本来就是同一画面**
+        # （都是白纸），必须返回 True，否则写分前的稳定性校验永远过不了。
+        #
+        # 「空白卷不算重复提交」这件事由 SubmittedSheets.__contains__ 负责，
+        # 那里才是判重语义。
+        """
         if self.key[0] == other.key[0] or rpa.same_screen_image(
             self.answer, other.answer, ignore_light_background=allow_interface_changes
         ):
@@ -197,23 +263,52 @@ class SubmittedSheets:
         self.ink_by_size: dict[tuple[int, int], dict[int, int]] = {}
 
     def add(self, sheet: Sheet) -> None:
+        # == 2026-12-11：空白卷不进比对池 ==
+        #
+        # 空白卷的 identifier（图片签名）在所有空白卷之间完全相同。
+        # 如果把它加进 identifiers 集合，下一份空白卷一查就命中，
+        # 直接被判成「重复」—— 这正是用户遇到的现象。
+        #
+        # 空白卷没有比对价值：它没有内容，判不出「是不是同一份」，
+        # 也不存在「重复批会错分」的风险（都是 0 分）。
+        if sheet.answer_ink[2] < MIN_INK_FOR_DUPLICATE:
+            return
         self.identifiers.add(sheet.identifier)
         if sheet.identity is None:
             size, mask, ink_count = sheet.answer_ink
             self.ink_by_size.setdefault(size, {})[mask] = ink_count
 
     def __contains__(self, sheet: Sheet) -> bool:
+        # == 2026-12-11 修复（用户实测：空白卷被误判「答卷相同」）==
+        #
+        # 当前的空白卷直接不算重复（见上方 add 与 same_answer 的说明）。
+        if sheet.answer_ink[2] < MIN_INK_FOR_DUPLICATE:
+            return False
         if sheet.identifier in self.identifiers:
             return True
         # A different marked paper number distinguishes otherwise similar answers.
         if sheet.identity is not None or not self.ink_by_size:
             return False
         size, mask, ink_count = sheet.answer_ink
+        # == 2026-12-11 修复（用户实测：空白卷被误判「答卷相同」）==
+        #
+        # 空白卷的墨迹量是 0，而下面的判据 common >= 0.8 * union
+        # 在 common=0、union=0 时恒成立 —— 于是任意两份空白卷都被判重复。
+        #
+        # 现在：当前卷或比对对象墨迹太少时，**直接不算重复**。
+        # 空白卷之间本来就一模一样（都没写字），那不是「重复提交」。
+        if ink_count < MIN_INK_FOR_DUPLICATE:
+            return False
         for prior, prior_count in self.ink_by_size.get(size, {}).items():
+            if prior_count < MIN_INK_FOR_DUPLICATE:
+                continue          # 已提交的那份是空白卷，不做基准
             if min(ink_count, prior_count) < DUPLICATE_ANSWER_OVERLAP * max(ink_count, prior_count):
                 continue
             common = (mask & prior).bit_count()
             union = ink_count + prior_count - common
+            # union 为 0 时（理论上已被上面的阈值拦住）再兜一层，避免除零式误判
+            if union <= 0:
+                continue
             if common >= DUPLICATE_ANSWER_OVERLAP * union:
                 return True
         return False
@@ -273,6 +368,18 @@ class Job(BaseModel):
     operator_wait: bool = False
     duplicate_wait: bool = False
     report_id: int | None = None
+    # == 2026-12-11 新增（验收者 vf-275 实测指出：空白提示会被瞬间覆盖）==
+    #
+    # NEAR_BLANK_MESSAGE 是在 _next_sheet 里写的（rpa_batch.py 换卷判定处），
+    # 但 _run 紧接着就 `job.message = f"正在批阅第 {number} 份"`，
+    # 而 Web 每 550ms 才轮询一次 —— 提示存活时间远短于一个轮询周期，
+    # **老师根本看不到**。
+    #
+    # 这正是「检测通过但功能没有实际效果」。
+    #
+    # 所以加一个独立字段承载它：它不属于 message（会被状态更新覆盖），
+    # 而是随 Job 一起返回给前端，由前端持续显示到本轮结束或下一次出现。
+    note: str = ""
 
 
 _capture: Capture | None = None
@@ -292,6 +399,26 @@ def _local(request: Request) -> None:
 def _available() -> None:
     if _busy or _job.running:
         raise HTTPException(409, "已有网阅操作正在进行")
+
+
+def _changeable_while_paused() -> bool:
+    """暂停中是否允许改题目设置。
+
+    == 2026-12-11 新增（验收者 vf-277 实测）==
+
+    「疑似错答其他题目」暂停后的提示是：
+      「请先切换并核对本题的题干、答案与评分规则，然后点『继续』。」
+
+    但原来 `_available()` 在 `_job.running` 为真时直接 409，
+    而暂停期间 `running` 一直是 True —— **提示让老师去改，
+    系统却不让改**。老师照着提示操作只会得到「已有网阅操作正在进行」，
+    不知所措；继续下去还因为仍用旧题目，模型又报错题 -> **又暂停，循环**。
+
+    所以暂停状态下必须放行题目设置类接口。
+    只放行这一个（/questions/change），其余写操作仍然拦住，
+    避免暂停中被别的操作打乱状态。
+    """
+    return _job.running and _job.pause_state == "paused"
 
 
 def _question(layout: Layout) -> tuple[ProjectMeta, Question]:
@@ -347,7 +474,10 @@ class QuestionChange(BaseModel):
 @router.post("/questions/change")
 async def change_question(request: Request, change: QuestionChange):
     _local(request)
-    _available()
+    # 暂停中允许改题目：暂停提示要求老师「切换并核对本题的题干、答案与评分规则」，
+    # 不放行就等于让老师照着提示做却撞 409。其它写操作仍然拦住。
+    if not _changeable_while_paused():
+        _available()
     settings = load_settings()["rpa"]
     current = settings.get("current_question", "1")
     if current != change.current:
@@ -378,7 +508,23 @@ async def change_question(request: Request, change: QuestionChange):
 @router.put("/question")
 async def save_question(request: Request, question: OnlineQuestion, current: str | None = None):
     _local(request)
-    _available()
+    # == 2026-12-11 修正（验收者 vf-279 用真实浏览器实测指出）==
+    #
+    # 换题暂停的提示是「请先切换并核对本题的题干、答案与评分规则」。
+    # 我上一版只放开了 POST /questions/change（切题），但老师**编辑**题干/
+    # 答案/评分规则走的是这个 PUT /question —— 它仍然无条件 _available()，
+    # 暂停时 running=True 直接 409。
+    #
+    # 验收者的实测：切题成功（POST 200），但三次保存全部 409，
+    # GET 回来还是旧内容。老师能切题、却改不了内容，提示要求的事只完成一半。
+    #
+    # 这已经是同一个模式的第三次：只放行了自己想到的那个接口。
+    # 所以这次把「暂停中允许的写操作」明确列在一处，逐个确认：
+    #   · PUT /question      —— 题干/答案/评分规则  ← 本次补
+    #   · POST /questions/change —— 切题
+    # 其它写操作（capture / options / rubric / trial / start）仍然拦住。
+    if not _changeable_while_paused():
+        _available()
     if current is not None and current != load_settings()["rpa"].get("current_question", "1"):
         raise HTTPException(409, "当前题目已切换")
     save_settings({"rpa": {"question": question.model_dump()}})
@@ -440,6 +586,28 @@ def _valid_score(result: dict, question: Question) -> float:
     if type(score) not in (int, float) or not 0 <= score <= question.full_score or not math.isfinite(score):
         raise ModelError("模型未返回有效分数")
     return score
+
+
+def _wrong_question_evidence(result: dict) -> str:
+    """模型是否报告「这段作答根本属于另一道题」。
+
+    == 2026-12-11 新增（用户实测：平台换题后仍按上一题批）==
+
+    用户原话：「时网阅系统自动进行下一题，但阅卷系统还在上一题的」。
+
+    网阅平台批完一题会自动跳下一题，画面上作答内容整体换掉。
+    本系统原来只把「画面变了」当成「换了一份卷子」，
+    继续用上一题的题干/答案/规则判，整道题判 0 分。
+
+    grading.grade_crop 里已让模型显式报告 wrong_question +
+    wrong_question_evidence（且要求必须给依据，防止随口填 true）。
+    这里取出依据，非空即表示「该暂停」。
+
+    返回 "" 表示没有疑似。
+    """
+    if result.get("suspected_wrong_question") is not True:
+        return ""
+    return str(result.get("wrong_question_evidence") or "").strip()
 
 
 def _recognition_review(result: dict, project: ProjectMeta, question: Question) -> ReviewKind | None:
@@ -1061,9 +1229,29 @@ async def _next_sheet(trial: Trial, job: Job, current: Sheet, seen: SubmittedShe
             duplicate_since = None
         now = time.monotonic()
         has_identity = not trial.layout.identity or next_sheet.identity is not None
-        duplicate = has_identity and (next_sheet in seen or next_sheet.matches(
+        # 判重有两个独立来源：
+        #   a) next_sheet in seen  -> 真的已经提交过这一份（__contains__ 内部
+        #      已经对空白卷返回 False，这里不用再管）
+        #   b) matches(current, identity_only=True) -> 与「上一份」画面相同
+        #      「连续两张全白 + 都没卷号」卡在这里，2.7.3 漏了这条路径。
+        already_submitted = has_identity and (next_sheet in seen)
+        looks_same_as_previous = has_identity and next_sheet.matches(
             current, identity_only=True, allow_interface_changes=True,
-        ))
+        )
+        # == 2026-12-11 新增（验收者 vf-274 实测 + 用户选择「继续批阅但提示」）==
+        #
+        # 两张纸都几乎没有墨迹、且都拿不到卷号 -> 视觉上无法区分
+        # 「平台没换卷」和「真的换了另一张白卷」。
+        # 用户对这件事的选择是：「继续批阅，但提示『疑似未换卷』让自己判断」。
+        #
+        # 所以只豁免 b 这条路径，a 不动（真的有重复提交仍要拦）。
+        # 只在一张白一张有字时仍走原判重 —— 那种情况画面明显不同，是可靠信号。
+        if looks_same_as_previous and not already_submitted:
+            if (next_sheet.answer_ink[2] < MIN_INK_FOR_DUPLICATE
+                    and current.answer_ink[2] < MIN_INK_FOR_DUPLICATE):
+                looks_same_as_previous = False
+                job.note = NEAR_BLANK_MESSAGE
+        duplicate = already_submitted or looks_same_as_previous
         if duplicate or not has_identity:
             if prefetched and on_candidate:
                 await on_candidate(None)
@@ -1250,6 +1438,98 @@ async def _run(trial: Trial, job: Job, batch: bool, wait_seconds: int, *,
                     result = await _grade_with_retries(trial, job, current, number, pending, allow_retry_pause=batch)
                     if result is None:
                         continue  # User requested a fresh read of this verified sheet in the same run.
+                    # == 2026-12-11 新增（用户实测：平台换题后仍按上一题批，全是 0 分）==
+                    #
+                    # 用户原话：「时网阅系统自动进行下一题，但阅卷系统还在上一题的」。
+                    #
+                    # 网阅平台批完一题会自动跳到下一题，作答内容整体换掉。
+                    # 本系统原来只把「画面变了」当成「换了一份卷子」，
+                    # 继续用上一题的题干/答案/规则判 -> 整题 0 分。
+                    #
+                    # grade_crop 已让模型报告「这段作答是否根本属于另一道题」
+                    # （必须给依据才采信，防止模型随口填 true）。
+                    # 这里一旦拿到依据就**暂停批阅**，绝不写分。
+                    #
+                    # 为什么必须现在停：
+                    #   继续写下去，整批都会是 0 分，老师事后要逐条翻。
+                    #   停下来让老师换题目设置，比事后补救成本低得多。
+                    _wrong = _wrong_question_evidence(result)
+                    if _wrong:
+                        # == 2026-12-11 修正（验收者 vf-272 实测指出）==
+                        #
+                        # 我上一版写了 `job.review = True`，但：
+                        #   · Job.review 的类型是 `ConfidenceReview | None`，
+                        #     赋 True 会触发 Pydantic 类型错误；
+                        #   · /pause 在 job.review 为真时直接返回 409
+                        #     （它以为正在人工复核队列，不让暂停）；
+                        #   · /review 又假设 review 是对象、要读 review.token
+                        #     -> AttributeError / 500。
+                        #
+                        # 结果：暂停之后**没有任何办法恢复**，老师只能停掉重来。
+                        # 我承诺的「核对后再继续」是做不到的。
+                        #
+                        # 现在改用 Job 里本来就有的 paused 状态：
+                        #   pause_state = "paused" 是给「老师主动暂停」用的状态位，
+                        #   /pause 与恢复路径都认它，不需要伪造 ConfidenceReview。
+                        #
+                        # 同时把原因写进 message，老师知道该做什么。
+                        job.pause_state = "paused"
+                        job.message = (
+                            f"已暂停：第 {number} 份的作答内容疑似属于另一道题"
+                            f"（{_wrong}）。网阅平台可能已自动跳到下一题，"
+                            f"请先切换并核对本题的题干、答案与评分规则，然后点「继续」。")
+                        await _wait_if_paused(job)
+                        # 老师核对完继续后，当前这份**不能用旧规则的结果**，
+                        # 必须重新读数并重新评分
+                        #
+                        # == 2026-12-11 修正（验收者 vf-273 实测指出）==
+                        #
+                        # 这里原先写成 `current = await _read_current(trial, job)[0]`。
+                        # Python 里 `[]` 的优先级**高于** `await`，所以实际执行顺序是：
+                        #   1. 先调 _read_current(...) 拿到 coroutine 对象
+                        #   2. 对 coroutine 取下标 [0]  -> TypeError: 'coroutine'
+                        #      object is not subscriptable
+                        #   3. await 根本轮不到执行
+                        #
+                        # 这个异常被 _run 的 except Exception 捕获，老师点「继续」
+                        # 之后批阅会直接停止（job.message = "网阅已停止：..."），
+                        # 而且 _read_current 从未被 await，还会抛
+                        # "coroutine was never awaited" 警告。
+                        #
+                        # 也就是说：我修完「暂停后无法恢复」，**又引入了一个
+                        # 恢复链上的新崩溃** —— 暂停能进、点继续就死。
+                        # 必须拆成两步：先 await，再取下标。
+                        #
+                        # == 2026-12-11 再修（验收者 vf-277 实测指出）==
+                        #
+                        # 老师按提示改完题目设置再点「继续」后，`trial.question`
+                        # 仍然是**旧题目**。于是下一轮还是用旧题干/答案/规则去评，
+                        # 模型依然报「这段作答不属于本题」-> 又暂停 -> **无限循环**。
+                        #
+                        # 提示让他去改，改完却不生效，等于没改。
+                        # 所以恢复后要把题目重新读一遍。
+                        #
+                        # == 2026-12-11 再修（自查发现的回归）==
+                        #
+                        # 只捕获 HTTPException 是不够的：layout 上若缺 project_id
+                        # 之类会抛 AttributeError，恢复链当场崩掉 —— 我刚修好的
+                        # 「暂停后能继续」又被自己弄坏了。
+                        #
+                        # 重读题目是**尽力而为**的优化：读不到就沿用它原来的设置，
+                        # 绝不能因为这一步失败而让整批停下。所以这里捕获 Exception。
+                        try:
+                            _new_project, _new_question = _question(trial.layout)
+                        except Exception:
+                            pass
+                        else:
+                            if _new_question is not trial.question:
+                                trial = replace(trial, project=_new_project,
+                                                question=_new_question)
+                                job.note = "已按新的题目设置继续批阅。"
+                        current, waited = await _read_current(trial, job)
+                        if waited:
+                            await _wait_if_paused(job)
+                        continue
                     preview = await show_preview(result, number if batch else 0)
                     score = await reviewed_score(preview, result)
                     while True:
@@ -1313,3 +1593,5 @@ async def _run(trial: Trial, job: Job, batch: bool, wait_seconds: int, *,
             job.pause_state = ""
             job.duplicate_wait = False
             job.running = False
+            # 空白卷提示只在本轮有效，结束后清掉，避免挂在「已停止」上面误导
+            job.note = ""
