@@ -11,3 +11,7 @@ PyMuPDF==1.28.2
 python-multipart==0.0.34
 pywin32==312
 uvicorn==0.55.0
+# 内置 Hub 的账号密钥用 Fernet 加密存储（hub/security.py）
+cryptography==51.0.1
+# 扫码接入 Hub 时生成二维码（hub/api.py）
+qrcode==8.2
