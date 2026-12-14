@@ -2062,7 +2062,14 @@ async def grade_batch(
                     item = fut.result()
                 except Exception as exc:
                     # one() 内部已兜异常，这里只兜意外情况，避免整批中断
-                    print(f"[grade_batch] 单任务异常: {type(exc).__name__}: {exc}", flush=True)
+                    job.done += 1
+                    job.failed += 1
+                    try:
+                        print(f"[grade_batch] 单任务异常: {type(exc).__name__}: {exc}", flush=True)
+                    except Exception:
+                        pass
+                    if on_progress:
+                        on_progress(job)
                     continue
                 async with lock:
                     buffer.append(item)

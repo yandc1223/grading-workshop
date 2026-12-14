@@ -7,6 +7,7 @@ import hashlib
 import io
 import filecmp
 import json
+import math
 import os
 import re
 import secrets
@@ -118,6 +119,13 @@ async def get_settings():
 
 @app.post("/api/settings")
 async def post_settings(patch: dict = Body(...)):
+    model = patch.get("model", {})
+    if not isinstance(model, dict):
+        raise HTTPException(422, "模型设置必须是对象。")
+    if "concurrency" in model:
+        value = model["concurrency"]
+        if type(value) is not int or not 1 <= value <= 32:
+            raise HTTPException(422, "并发数须为 1 到 32 的整数。")
     return save_settings(patch)
 
 
@@ -286,15 +294,28 @@ async def list_projects():
 
 @app.post("/api/projects")
 async def create_project(payload: dict = Body(...)):
+    # create_project 会立即落盘，先确认所有数值都能用于建项。
+    try:
+        if any(isinstance(payload.get(k), bool) for k in ("full_score", "step", "pages_per_student")):
+            raise ValueError
+        full_score = float(payload.get("full_score", 10))
+        step = float(payload.get("step", 1))
+        pages = payload.get("pages_per_student", 1)
+        if isinstance(pages, float) and not pages.is_integer():
+            raise ValueError
+        pages = int(pages)
+        if pages < 1 or not all(math.isfinite(v) and v > 0 for v in (full_score, step)):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise HTTPException(422, "满分和步长须为有限正数，每份页数须为正整数。") from exc
+    q = Question(index=1, title="第1题", full_score=full_score, step=step)
     meta = store.create_project(
         name=(payload.get("name") or "未命名阅卷").strip(),
         grade=payload.get("grade") or "高三",
         subject=payload.get("subject") or "语文",
         question_type=payload.get("question_type") or "作文题",
     )
-    q = Question(index=1, title="第1题", full_score=float(payload.get("full_score") or 10),
-                 step=float(payload.get("step") or 1))
-    meta.pages_per_student = max(1, int(payload.get("pages_per_student") or 1))
+    meta.pages_per_student = pages
     # == 2026-12-11 按用户要求：逐份定位作答区默认关闭 ==
     #
     # 用户原话：「把逐份识别答题区域，在任何情况下都默认关闭，或者直接删掉，
@@ -341,6 +362,10 @@ async def update_project(pid: str, payload: dict = Body(...)):
     # == 2026-12-10 修正（验收者 vf-258）：必须用 asyncio.Lock，不能用 threading.RLock ==
     # 原因见 _commit_guard 的说明：FastAPI 单事件循环线程 + RLock 可重入 = 没锁。
     async with _commit_guard(pid):
+        if grading.get_job(pid).running and any(
+                key in payload for key in ("questions", "question_type", "pages_per_student",
+                                           "grade", "subject", "auto_layout", "identify_student")):
+            raise HTTPException(409, "批阅进行中，请先停止任务再修改批阅设置。")
         if _expected is not None:
             _now = store.project_revision(pid)
             if not store.revisions_equal(_expected, _now):
@@ -361,7 +386,10 @@ def _update_project_body(pid: str, payload: dict):
         if k in payload and payload[k] is not None:
             setattr(p, k, payload[k])
     if "questions" in payload and isinstance(payload["questions"], list):
-        p.questions = [Question(**q) for q in payload["questions"]]
+        try:
+            p.questions = [Question(**q) for q in payload["questions"]]
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, "题目或作答区域格式不正确。") from exc
         if any(q.id in p.deleted_question_ids for q in p.questions):
             raise HTTPException(409, "题目已删除，请重新打开考试后编辑")
     p.pages_per_student = max(1, int(p.pages_per_student))
@@ -396,6 +424,15 @@ def _update_project_body(pid: str, payload: dict):
             question.template_page = None
         p.confirmed_sheet_keys = []
         p.group_version = int(getattr(p, "group_version", 0) or 0) + 1
+    if isinstance(payload.get("questions"), list):
+        for q in p.questions:
+            # regions 页码相对每份卷，page_regions 的键则为 PDF 绝对页码。
+            if (any(not 0 <= r.page < p.pages_per_student for r in q.regions)
+                    or any(i < 0 or (p.page_count and i >= p.page_count) for i in q.page_regions)):
+                raise HTTPException(422, f"第 {q.index} 题作答区域页码超出范围。")
+            for r in (*q.regions, *q.page_regions.values()):
+                if not (0 <= r.x < r.x + r.w <= 1 + 1e-9 and 0 <= r.y < r.y + r.h <= 1 + 1e-9):
+                    raise HTTPException(422, f"第 {q.index} 题作答区域须在页面内，且宽高必须大于零。")
     store.save_project(p)
     return p
 
@@ -501,8 +538,13 @@ async def upload_exam(pid: str, file: UploadFile):
             target.write_bytes(raw)
             pages = pdfops.page_count(target)
         elif name.endswith(".pdf"):
-            target.write_bytes(raw)
-            pages = pdfops.page_count(target)
+            with TemporaryDirectory(dir=directory) as tmp:
+                staged = Path(tmp) / "exam.pdf"
+                staged.write_bytes(raw)
+                pages = pdfops.page_count(staged)
+                if pages < 1:
+                    raise ValueError("试卷没有可读取的页面")
+                staged.replace(target)
         else:
             pdfops.photos_to_pdf([io.BytesIO(raw)], target)
             pages = pdfops.page_count(target)
@@ -548,6 +590,12 @@ async def region_check(pid: str, payload: dict = Body(default={})):
                                    round((rg.y + rg.h) * 1000, 1)]})
     if not areas:
         raise HTTPException(400, "没有可核对的区域")
+    for area in areas:
+        box = area.get("bbox") if isinstance(area, dict) else None
+        if not (isinstance(box, list) and len(box) == 4
+                and all(type(v) in (int, float) for v in box)
+                and 0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000):
+            raise HTTPException(422, "作答区域须使用 0–1000 范围内的左、上、右、下坐标，且宽高必须大于零。")
 
     try:
         image = pdfops.render_page_png(p.paper_file, page, dpi=145)
@@ -1402,7 +1450,10 @@ async def unblock_project(pid: str, payload: dict = Body(default={})):
             500,
             f"解除阻断失败（{str(exc)[:80]}），项目仍处于阻断状态：{_reason}。"
             "请检查磁盘空间后重试。")
-    print(f"[unblock] {pid} 解除阻断，原因：{_reason}；核对说明：{ack}", flush=True)
+    try:
+        print(f"[unblock] {pid} 解除阻断，原因：{_reason}；核对说明：{ack}", flush=True)
+    except Exception:
+        pass
     return {"ok": True, "blocked": False, "message": "已解除阻断"}
 
 
@@ -1556,7 +1607,10 @@ def _import_paper(p: ProjectMeta, write_pdf, *, force: bool = False):
                 store.save_project(fresh)
                 return True
             except Exception:
-                print(f"[import_paper] 无法写入阻断标记：{reason}", flush=True)
+                try:
+                    print(f"[import_paper] 无法写入阻断标记：{reason}", flush=True)
+                except Exception:
+                    pass
                 return False
 
         def _restore_bytes() -> list[str]:
@@ -1733,6 +1787,8 @@ async def get_paper(pid: str):
     p = _project(pid)
     if not p.paper_file:
         raise HTTPException(404, "未上传")
+    if not Path(p.paper_file).is_file():
+        raise HTTPException(404, "答题卡文件不存在，请重新上传。")
     return FileResponse(p.paper_file, media_type="application/pdf")
 
 
@@ -2560,10 +2616,26 @@ def _validate_local_rubric(question: Question) -> None:
 @app.post("/api/projects/{pid}/grade")
 async def start_grade(pid: str, payload: dict = Body(default={})):
     # == 2026-12-09 加计时：定位「点批量阅卷后要等 40 秒」==
+    # == 2026-12-12 加固：print 必须包住异常 ==
+    #
+    # 实测发现（全功能验收 round-20261212）：当 stdout 被换成**会抛异常的流**时
+    # （IDE 调试、服务化部署、CI 截获输出、管道重定向都可能这样），
+    # `print(..., flush=True)` 会抛 OSError 并冒泡成 500，
+    # 于是「空项目批阅」这种本该稳定返回 400 的路径变成 500。
+    #
+    # 这里的输出纯粹用于定位耗时，不该有能力影响请求结果，
+    # 所以吞掉一切异常。用户双击启动时 stdout 是 None，print 本就会静默跳过，
+    # 加固后行为完全一致。
     _t_start = time.time()
     def _lap(name):
-        print(f"[start_grade] {name}: {time.time()-_t_start:.2f}s", flush=True)
+        try:
+            print(f"[start_grade] {name}: {time.time()-_t_start:.2f}s", flush=True)
+        except Exception:
+            pass
     double_pass = _local_double_pass(payload)
+    # 编辑可能正在工作线程写入；从这里到设置 running 之间不让出事件循环。
+    if _project_async_lock(pid).locked():
+        raise HTTPException(409, "项目正在更新，请稍后再开始批阅。")
     p = _project(pid)
     _lap("读项目")
     # == 2026-12-10：有阻断标记时禁止批阅 ==
@@ -2731,9 +2803,20 @@ async def _run(pid: str, ids: list[str] | None, failed_items: set[tuple[int, str
     except Exception as e:
         # 2026-12-09：把异常打到日志。原来只写进 job.message，
         # 服务端 stdout 看不到，批量任务「一瞬间就结束」时无从查起。
+        #
+        # == 2026-12-12 加固（全功能验收 round-20261212）==
+        # 这一段是 asyncio.create_task 起的后台任务里的**异常处理分支**。
+        # 如果 print / traceback.print_exc 自己抛异常（stdout 被换成会抛异常的流，
+        # IDE 调试、服务化部署、CI 截获输出时都可能），异常会从未处理的后台任务冒出去，
+        # 后果比原异常更严重：j.running 停在 True，界面永远显示「批阅中」，
+        # 用户只能重启软件。
+        # 现在把日志输出与状态写入分开保护，确保状态一定能被复位。
         import traceback
-        print(f"[_run] 批阅失败 pid={pid}: {type(e).__name__}: {e}", flush=True)
-        traceback.print_exc()
+        try:
+            print(f"[_run] 批阅失败 pid={pid}: {type(e).__name__}: {e}", flush=True)
+            traceback.print_exc()
+        except Exception:
+            pass
         j = grading.get_job(pid)
         j.running = False
         j.message = f"批阅失败：{e}"
@@ -2966,7 +3049,14 @@ async def update_result(pid: str, rid: str, payload: dict = Body(...)):
                 return r.model_dump()
             if "score" in payload:
                 q = next((q for q in _project(pid).questions if q.id == r.question_id), None)
-                v = float(payload["score"])
+                if type(payload["score"]) not in (int, float):
+                    raise HTTPException(422, "分数必须是数值。")
+                try:
+                    v = float(payload["score"])
+                except OverflowError as exc:
+                    raise HTTPException(422, "分数超出数值范围。") from exc
+                if not math.isfinite(v):
+                    raise HTTPException(422, "分数必须是有限数值。")
                 if q:
                     v = max(0.0, min(v, q.full_score))
                 r.score = round(v, 2)
@@ -2996,6 +3086,8 @@ async def export_pdf(pid: str):
             f"项目数据需要先核对：{p.blocked_reason}。请重新导入答题卡或重新配对后再导出。")
     if not p.paper_file:
         raise HTTPException(404, "未上传")
+    if not Path(p.paper_file).is_file():
+        raise HTTPException(404, "答题卡文件不存在，请重新上传。")
     qmap = {q.id: q for q in p.questions}
     marks = []
     for r in store.load_results(pid):
