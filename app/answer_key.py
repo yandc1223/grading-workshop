@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from unicodedata import normalize
 
 # 合法选项字母范围（最终是否合法还要看 option_count）
 VALID_LETTERS = "ABCDEFGH"
@@ -52,20 +53,45 @@ _RANGE_RE = re.compile(
 # 逐题格式：`1:A` / `1.A` / `1 A`
 # 同样放宽到 A-Z，非法选项交给校验报错，不要静默跳过。
 _SINGLE_RE = re.compile(
-    r"(?:^|(?<=[\s,;；、]))(\d{1,3})\s*[:：.．=]\s*([A-Za-z])(?=$|[\s,;；、])",
+    r"(?:^|(?<=[\s,;；、]))(\d{1,5})\s*[:：.．=]\s*([A-Za-z]+)(?=$|[\s,;；、])",
     re.M,
 )
-# 纯字母串（配合区间）
-_LETTERS_ONLY_RE = re.compile(r"^[A-Ha-h]+$")
+_SEQUENCE_SEPARATOR_RE = re.compile(r"\s*[,，;；、]\s*")
+_SEQUENCE_RE = re.compile(r"[A-Za-z]+(?:\s*[,，;；、]\s*[A-Za-z]+)*")
 
 
 def parse(text: str, *, start_index: int = 1, sub_count: int,
           option_count: int = 4) -> ParsedKey:
+    """Accept numbering from 1 or from start_index; always return start_index keys."""
+    first = _parse_numbered(text, start_index=1, sub_count=sub_count, option_count=option_count)
+    if first.ok:
+        if start_index == 1:
+            return first
+        return ParsedKey(answers={start_index + i: value for i, value in enumerate(first.answers.values())},
+                         warnings=first.warnings)
+    if start_index == 1:
+        return first
+    # A single question numbered 5 may be pasted as `5:A 6:B`, or as `1:A 2:B` / `A, B`.
+    return _parse_numbered(text, start_index=start_index, sub_count=sub_count, option_count=option_count)
+
+
+def canonical(text: str, *, start_index: int = 1, sub_count: int,
+              option_count: int = 4) -> str:
+    """One validated answer format for storage and all grading/import/chat callers."""
+    parsed = parse(text, start_index=start_index, sub_count=sub_count, option_count=option_count)
+    if not parsed.ok:
+        raise AnswerKeyError("；".join(parsed.errors))
+    return ", ".join(parsed.answers[start_index + i] for i in range(sub_count))
+
+
+def _parse_numbered(text: str, *, start_index: int = 1, sub_count: int,
+                    option_count: int = 4) -> ParsedKey:
     """解析用户录入的选择题答案。
 
-    支持两种写法，可混用：
+    支持三种写法，带题号的两种可混用：
+      顺序：`A, CD, B`            （每题一组，逗号分隔）
       区间：`1-10: ABDBABDACB`    （题号连续，字母按顺序对应）
-      逐题：`1:A 2:B 3:D`         （显式题号）
+      逐题：`1:A 2:CD 3:B`        （显式题号）
 
     == 非法输入绝不能被静默忽略（2026-12-07 修复）==
     #
@@ -81,9 +107,15 @@ def parse(text: str, *, start_index: int = 1, sub_count: int,
     #      有就报错，不放过任何无法理解的内容
     """
     out = ParsedKey()
-    raw = (text or "").strip()
+    raw = normalize("NFKC", text or "").strip()
     if not raw:
         out.errors.append("答案为空")
+        return out
+    if _SEQUENCE_RE.fullmatch(raw):
+        raw = " ".join(f"{idx}:{value}" for idx, value in enumerate(
+            _SEQUENCE_SEPARATOR_RE.split(raw), start_index))
+    if type(option_count) is not int or not 2 <= option_count <= len(VALID_LETTERS):
+        out.errors.append("选项数应为 2 至 8 的整数")
         return out
 
     # 选项上限：option_count=4 -> 合法字母为 A~D
@@ -129,8 +161,11 @@ def parse(text: str, *, start_index: int = 1, sub_count: int,
             continue
         for offset, ch in enumerate(letters):
             idx = lo + offset
-            if idx in got and got[idx] != ch:
-                conflicts.append(f"第 {idx} 题出现冲突答案：{got[idx]} 与 {ch}")
+            if idx in got:
+                if got[idx] != ch:
+                    conflicts.append(f"第 {idx} 题出现冲突答案：{got[idx]} 与 {ch}")
+                else:
+                    out.errors.append(f"第 {idx} 题的答案重复出现")
                 continue
             got[idx] = ch
         consumed.append((m.start(), m.end()))
@@ -146,15 +181,22 @@ def parse(text: str, *, start_index: int = 1, sub_count: int,
             idx = int(m.group(1))
         except ValueError:
             continue
-        ch = m.group(2).upper()
-        err = check_letter(idx, ch)
-        if err:
-            bad_letters.append(err)
+        choices = m.group(2).upper()
+        errors = [err for ch in choices if (err := check_letter(idx, ch))]
+        if errors:
+            bad_letters.extend(errors)
             continue
-        if idx in got and got[idx] != ch:
-            conflicts.append(f"第 {idx} 题出现冲突答案：{got[idx]} 与 {ch}")
+        if len(set(choices)) != len(choices):
+            bad_letters.append(f"第 {idx} 题答案 {choices} 中有重复选项")
             continue
-        got[idx] = ch
+        value = "".join(sorted(choices))
+        if idx in got:
+            if got[idx] != value:
+                conflicts.append(f"第 {idx} 题出现冲突答案：{got[idx]} 与 {value}")
+            else:
+                out.errors.append(f"第 {idx} 题的答案重复出现")
+            continue
+        got[idx] = value
         consumed.append((m.start(), m.end()))
 
     if bad_letters:
@@ -176,8 +218,7 @@ def parse(text: str, *, start_index: int = 1, sub_count: int,
 
     if not got and not out.errors:
         out.errors.append(
-            "没能解析出任何答案。支持两种写法："
-            "「1-10: ABDBABDACB」或「1:A 2:B 3:D」")
+            "没能解析出任何答案。示例：「A, CD, B」「1:A 2:CD 3:B」或「1-10: ABDBABDACB」。")
         return out
 
     # ---- 范围与完整性校验 ----
@@ -228,7 +269,7 @@ def _looks_like_answer(residue: str) -> str:
     if not cleaned:
         return ""
     # 夹在分隔符之间的任何字母或数字，都视为未识别
-    tokens = re.findall(r"[A-Za-z0-9]+", cleaned)
+    tokens = re.findall(r"[^\s,;；、\-~—到至:：.．=]+", cleaned)
     return " ".join(tokens[:8]) if tokens else ""
 
 

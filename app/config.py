@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "4.1.4"
 APP_USER_MODEL_ID = "Yandongchen.GradingWorkshop"
 APP_CREDIT = "由严东晨设计，仅供学习交流"
 APP_WINDOW_TITLE = f"阅卷工坊 · {APP_CREDIT}"
@@ -45,7 +46,6 @@ else:
 _override = os.environ.get("GRADER_DATA_DIR", "").strip()
 
 BASE_DIR = APP_ROOT
-WEB_DIR = APP_ROOT / "web"
 DATA_DIR = Path(_override) if _override else RUN_ROOT / "data"
 PROJECTS_DIR = DATA_DIR / "projects"
 SETTINGS_FILE = DATA_DIR / "settings.json"
@@ -105,17 +105,32 @@ def load_settings() -> dict:
 
 
 def save_settings(patch: dict) -> dict:
-    cur = load_settings()
-    merged = _deep_merge(cur, patch)
-    text = json.dumps(merged, ensure_ascii=False, indent=2)
-    with NamedTemporaryFile(dir=SETTINGS_FILE.parent, delete=False) as tmp:
-        staged = Path(tmp.name)
-    try:
-        staged.write_text(text, encoding="utf-8")
-        staged.replace(SETTINGS_FILE)
-    finally:
-        staged.unlink(missing_ok=True)
-    return merged
+    # Read-modify-write must be serial across the Qt bridge's worker threads.
+    # Without this lock two settings saves can overwrite each other, or replace
+    # the same destination concurrently and surface WinError 5.
+    with _SETTINGS_LOCK:
+        cur = load_settings()
+        merged = _deep_merge(cur, patch)
+        text = json.dumps(merged, ensure_ascii=False, indent=2)
+        with NamedTemporaryFile(dir=SETTINGS_FILE.parent, delete=False) as tmp:
+            staged = Path(tmp.name)
+        try:
+            staged.write_text(text, encoding="utf-8")
+            for attempt in range(5):
+                try:
+                    staged.replace(SETTINGS_FILE)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    import time
+                    time.sleep(.02 * (attempt + 1))
+        finally:
+            staged.unlink(missing_ok=True)
+        return merged
+
+
+_SETTINGS_LOCK = threading.RLock()
 
 
 def model_ready() -> bool:

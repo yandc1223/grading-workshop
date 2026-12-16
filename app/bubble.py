@@ -11,6 +11,7 @@ from unicodedata import normalize
 
 from pydantic import BaseModel, Field
 
+from . import answer_key as answer_keys
 from .llm import ModelClient, ModelError, ModelJSONError, object_schema
 from .schemas import ProjectMeta, Question
 
@@ -73,7 +74,7 @@ def _answer_items(text: str) -> list[str]:
     return answers
 
 
-def parse_key(text: str, count: int, option_count: int) -> list[str]:
+def _parse_legacy_key(text: str, count: int, option_count: int) -> list[str]:
     key = _answer_items(text)
     if len(key) != count:
         raise ValueError(f"标准答案有 {len(key)} 项，小题数为 {count}，请核对")
@@ -84,6 +85,22 @@ def parse_key(text: str, count: int, option_count: int) -> list[str]:
             raise ValueError(f"第 {i + 1} 小题标准答案无效，请使用 {alphabet} 内的字母且每个选项只写一次")
         key[i] = choice
     return key
+
+
+def parse_key(text: str, count: int, option_count: int, *, start_index: int = 1) -> list[str]:
+    """Use the same parser for manual entry, document/image imports and grading."""
+    if type(count) is not int or not 1 <= count <= 100:
+        raise ValueError("填涂题的小题数必须在 1–100 之间")
+    if type(option_count) is not int or not 2 <= option_count <= 8:
+        raise ValueError("填涂题选项数需为 2 至 8")
+    # Legacy line/table replies sometimes have bare letter runs without separators.
+    # Only try that permissive form when the strict parser accepted nothing.
+    parsed = answer_keys.parse(text, start_index=start_index, sub_count=count, option_count=option_count)
+    if parsed.ok:
+        return [parsed.answers[start_index + i] for i in range(count)]
+    if not any(marker in text for marker in (":", "：", "=", "-", "—", "~", "到", "至")):
+        return _parse_legacy_key(text, count, option_count)
+    raise ValueError("；".join(parsed.errors))
 
 
 def configured(project: ProjectMeta, q: Question) -> AnswerSheet | None:
@@ -97,7 +114,7 @@ def configured(project: ProjectMeta, q: Question) -> AnswerSheet | None:
         raise ValueError("填涂题需要按顺序填写标准答案，例如 A, B, AB, CD")
     if not 1 <= q.sub_count <= 100:
         raise ValueError("填涂题的小题数必须在 1–100 之间")
-    key = parse_key(options.answer_key, q.sub_count, options.option_count)
+    key = parse_key(options.answer_key, q.sub_count, options.option_count, start_index=q.index)
     full = Decimal(str(q.full_score))
     if not full.is_finite() or full <= 0:
         raise ValueError("填涂题满分必须大于 0")
@@ -146,16 +163,26 @@ def score_marks(sheet: AnswerSheet, response: dict) -> dict:
     subtotal = Decimal(0)
     parts = []
     choices = []
+    rounded = []
+    for i, (mark, key, full) in enumerate(zip(marks, sheet.key, sheet.points), 1):
+        choice = _choice(mark, alphabet) if isinstance(mark, str) else None
+        points = _points(choice, key, full, sheet.options.policy) if choice is not None else Decimal(0)
+        subtotal += points
+        rounded.append(round(points, 4))
+    # Each part keeps its own rounded value. Grading allows the aggregate
+    # display-rounding tail (up to 0.00005 per part); no part is adjusted.
     transcript = []
     for i, (mark, key, full) in enumerate(zip(marks, sheet.key, sheet.points), 1):
         choice = _choice(mark, alphabet) if isinstance(mark, str) else None
         choices.append(choice)
         label = "无法确认" if choice is None else choice or "空白"
-        points = _points(choice, key, full, sheet.options.policy) if choice is not None else Decimal(0)
-        subtotal += points
         transcript.append(f"{i}. {label}")
-        parts.append({"name": f"第 {i} 小题", "score": float(round(points, 4)), "max": float(round(full, 4)),
+        parts.append({"name": f"第 {i} 小题", "score": float(rounded[i - 1]), "max": float(round(full, 4)),
                       "reason": f"识别为 {label}，标准答案 {key}"})
+    # Display rounding can make the last part exceed its rounded max by 0.0001
+    # (e.g. 10/3). It is still the exact same award, never a bonus. Allow that
+    # bounded tail when validating; do not change the individual part values.
+    parts[-1]["max"] = max(float(round(sheet.points[-1], 4)), float(rounded[-1]))
     review = None in choices or confidence < 0.65 or bool(response.get("needs_review"))
     return {
         "score": min(float(sum(sheet.points)), float(round(subtotal, 4))), "transcript": "\n".join(transcript),
@@ -211,4 +238,3 @@ async def read_marks(client: ModelClient, png: bytes, sheet: AnswerSheet,
                        or len(response["answers"]) != len(sheet.key)):
         raise ModelJSONError("模型回复中的填涂答案数量与小题数不符")
     return score_marks(sheet, response)
-

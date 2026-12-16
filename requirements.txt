@@ -15,3 +15,4 @@ uvicorn==0.55.0
 cryptography==51.0.1
 # 扫码接入 Hub 时生成二维码（hub/api.py）
 qrcode==8.2
+PySide6-Essentials==6.9.3

@@ -27,10 +27,8 @@ def hub_package_root() -> Path | None:
     """定位 hub 包所在目录：源码运行在项目根，打包后随 exe 解包到 _MEIPASS/hub。"""
     if getattr(sys, "frozen", False):
         base = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
-        for candidate in (base / "hub", base / "_internal" / "hub"):
-            if (candidate / "api.py").exists():
-                return candidate
-        return None
+        # PyInstaller keeps Python modules inside PYZ rather than as source files.
+        return base / 'hub'
     here = Path(__file__).resolve().parent
     for candidate in (here.parent / "hub", here / "hub", here.parent.parent / "hub"):
         if (candidate / "api.py").exists():
@@ -86,9 +84,7 @@ class EmbeddedHub:
             from hub.api import create_app  # type: ignore
 
             self.data_dir.mkdir(parents=True, exist_ok=True)
-            static = root / "web" / "dist"
-            self.app = create_app(self.data_dir, password=self.admin_password(),
-                                  static=static if static.exists() else None)
+            self.app = create_app(self.data_dir, password=self.admin_password(), static=None)
             self._started = True
             return self.app
         except Exception as exc:  # 依赖缺失、数据库损坏等

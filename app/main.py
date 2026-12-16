@@ -1,4 +1,4 @@
-"""阅卷工坊 · FastAPI 服务。启动后浏览器访问 http://127.0.0.1:8765"""
+"""阅卷工坊 · Qt 客户端本地业务接口。"""
 from __future__ import annotations
 
 import asyncio
@@ -15,13 +15,13 @@ import shutil
 import time
 from contextlib import asynccontextmanager
 from html import escape
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 
 from . import answer_generate, answer_import, answer_key, bubble, card_layout, card_pairing, concurrency_sync, docx_import, docx_table, embedded_hub, grading, hub_flow, local_scores, pdfops, report, store
@@ -31,7 +31,7 @@ from .rpa_batch import router as rpa_router, stop_for_shutdown
 from .rubric_chat import router as rubric_chat_router
 from .config import (APP_VERSION, APP_WINDOW_TITLE, DATA_DIR, HUB_CONCURRENCY_TARGET,
                      HUB_RPM_TARGET,
-                     WEB_DIR, load_settings, save_settings)
+                     load_settings, save_settings)
 from .llm import ModelClient
 from .schemas import ProjectMeta, Question, ResultItem
 
@@ -75,7 +75,7 @@ async def lifespan(_app: FastAPI):
     await asyncio.gather(stop_for_shutdown(), *tasks, return_exceptions=True)
 
 
-app = FastAPI(title="阅卷工坊", version=APP_VERSION, lifespan=lifespan)
+app = FastAPI(title="阅卷工坊", version=APP_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
 
 # 内嵌 WorkBuddy Hub：同进程托管，不额外占端口。失败只影响该功能，不影响阅卷。
 EMBEDDED = embedded_hub.mount(app, DATA_DIR / "hub")
@@ -114,7 +114,7 @@ async def health():
 
 @app.get("/api/settings")
 async def get_settings():
-    return load_settings()
+    return await asyncio.to_thread(load_settings)
 
 
 @app.post("/api/settings")
@@ -126,7 +126,7 @@ async def post_settings(patch: dict = Body(...)):
         value = model["concurrency"]
         if type(value) is not int or not 1 <= value <= 32:
             raise HTTPException(422, "并发数须为 1 到 32 的整数。")
-    return save_settings(patch)
+    return await asyncio.to_thread(save_settings, patch)
 
 
 @app.get("/api/model/ping")
@@ -178,6 +178,87 @@ async def hub_oauth_start():
 _HUB_LOGIN: dict[str, Any] = {}
 
 
+def _is_workbuddy_model(model: dict) -> bool:
+    if not model.get('api_key'):
+        return False
+    try:
+        url = urlsplit(model.get('base_url') or '')
+        return (url.scheme == 'http' and url.hostname in ('127.0.0.1', 'localhost', '::1')
+                and url.path.rstrip('/') == f'{embedded_hub.HUB_MOUNT}/v1')
+    except ValueError:
+        return False
+
+
+def _workbuddy_key(settings: dict) -> str:
+    key = (settings.get('workbuddy') or {}).get('api_key')
+    if key:
+        return key
+    # 旧版本只把授权写进当前模型/配置，不要求已经扫码的用户重扫。
+    candidates = [settings['model'], *((p.get('model') or {}) for p in settings.get('model_profiles', []))]
+    return next((m['api_key'] for m in candidates if _is_workbuddy_model(m)), '')
+
+
+def _activate_workbuddy_model(settings: dict, key: str, name: str) -> dict:
+    profiles = list(settings.get('model_profiles') or [])
+    old_id = settings.get('active_model_profile')
+    active = settings['model']
+    previous = next((p for p in profiles if p.get('id') == 'workbuddy'), {})
+    if old_id and _is_workbuddy_model(active) and not previous:
+        previous = next((p for p in profiles if p.get('id') == old_id), {})
+    if not previous:
+        old_key = _workbuddy_key(settings)
+        previous = next((p for p in profiles if _is_workbuddy_model(p.get('model') or {})
+                         and p['model']['api_key'] == old_key), {})
+    profile_id = previous.get('id') or 'workbuddy'
+    model = {**(active if _is_workbuddy_model(active) else previous.get('model', active)),
+             'base_url': f'http://{HOST_FOR_CLIENT}{embedded_hub.HUB_MOUNT}/v1',
+             'api_key': key, 'model': name}
+    profile = {'id': profile_id, 'name': '', 'model': model}
+    if previous:
+        profiles[profiles.index(previous)] = profile
+    else:
+        profiles.append(profile)
+    return save_settings({'model': model, 'model_profiles': profiles,
+                          'active_model_profile': profile_id, 'workbuddy': {'api_key': key}})
+
+
+async def _workbuddy_models(key: str) -> list[str]:
+    if not EMBEDDED.available:
+        raise HTTPException(503, EMBEDDED.error or '内嵌网关不可用')
+    try:
+        async with hub_flow.HubSession(EMBEDDED.app, EMBEDDED.admin_password()) as session:
+            allowed = await session.key_models(key)
+            return [name for name in await session.vision_models() if name in allowed]
+    except hub_flow.HubFlowError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.get('/api/hub/model-choice')
+async def workbuddy_model_choices():
+    settings = load_settings()
+    key = _workbuddy_key(settings)
+    if not key:
+        return {'authorized': False, 'models': [], 'active': ''}
+    models = await _workbuddy_models(key)
+    active = settings['model']
+    return {'authorized': True, 'models': models,
+            'active': active['model'] if _is_workbuddy_model(active) and active['api_key'] == key else ''}
+
+
+@app.post('/api/hub/model-choice')
+async def workbuddy_select_model(payload: dict = Body(...)):
+    key = _workbuddy_key(load_settings())
+    if not key:
+        raise HTTPException(409, '请先扫码接入 WorkBuddy。')
+    name = payload.get('model')
+    if not isinstance(name, str) or name not in await _workbuddy_models(key):
+        raise HTTPException(422, '此模型不在当前授权的视觉模型列表中。请刷新列表后重试。')
+    settings = load_settings()
+    if _workbuddy_key(settings) != key:
+        raise HTTPException(409, 'WorkBuddy 授权已更新，请刷新模型列表后重试。')
+    return _activate_workbuddy_model(settings, key, name)
+
+
 @app.post("/api/hub/oauth/poll")
 async def hub_oauth_poll(payload: dict = Body(default={})):
     """轮询授权结果；成功后自动建 Key 并写入模型设置。"""
@@ -222,16 +303,18 @@ async def hub_oauth_poll(payload: dict = Body(default={})):
     except hub_flow.HubFlowError as exc:
         raise HTTPException(502, str(exc))
     base_url = f"http://{HOST_FOR_CLIENT}{embedded_hub.HUB_MOUNT}/v1"
-    settings = load_settings()
-    profile = {"base_url": base_url, "api_key": key,
-               "model": (models[0] if models else settings["model"].get("model"))}
-    saved = save_settings({"model": profile})
+    selected = next((name for name in models if name != 'auto'), models[0] if models else '')
+    if selected:
+        _activate_workbuddy_model(load_settings(), key, selected)
+    else:
+        save_settings({'workbuddy': {'api_key': key}})
     # 授权刚完成，顺手把并发数对齐到 Hub 的真实容量。
     capacity = await concurrency_sync.probe_capacity(EMBEDDED, hub_flow.HubSession, key)
-    concurrency_sync.apply_to_settings(load_settings, save_settings, capacity)
+    if selected:
+        concurrency_sync.apply_to_settings(load_settings, save_settings, capacity)
     saved = load_settings()
     return {"done": True, "models": models, "key": key,
-            "base_url": base_url, "model": profile["model"], "settings": saved,
+             "base_url": base_url, "model": selected, "settings": saved,
             "concurrency": capacity, "account_sync": account_sync,
             "account_prune": prune}
 
@@ -289,7 +372,7 @@ async def hub_concurrency_sync():
 
 @app.get("/api/projects")
 async def list_projects():
-    return store.list_projects()
+    return await asyncio.to_thread(store.list_projects)
 
 
 @app.post("/api/projects")
@@ -340,12 +423,14 @@ async def create_project(payload: dict = Body(...)):
 
 @app.get("/api/projects/{pid}")
 async def get_project(pid: str):
-    p = _project(pid)
-    return {
-        "project": p,
-        "job": grading.get_job(pid).model_dump(),
-        "paper_url": f"/api/projects/{pid}/paper.pdf" if p.paper_file else None,
-    }
+    def work():
+        p = _project(pid)
+        return {
+            "project": p,
+            "job": grading.get_job(pid).model_dump(),
+            "paper_url": f"/api/projects/{pid}/paper.pdf" if p.paper_file else None,
+        }
+    return await asyncio.to_thread(work)
 
 
 @app.put("/api/projects/{pid}")
@@ -361,7 +446,7 @@ async def update_project(pid: str, payload: dict = Body(...)):
     _expected = payload.get("revision") if isinstance(payload.get("revision"), dict) else None
     # == 2026-12-10 修正（验收者 vf-258）：必须用 asyncio.Lock，不能用 threading.RLock ==
     # 原因见 _commit_guard 的说明：FastAPI 单事件循环线程 + RLock 可重入 = 没锁。
-    async with _commit_guard(pid):
+    async with _commit_guard(pid) as guard:
         if grading.get_job(pid).running and any(
                 key in payload for key in ("questions", "question_type", "pages_per_student",
                                            "grade", "subject", "auto_layout", "identify_student")):
@@ -372,7 +457,7 @@ async def update_project(pid: str, payload: dict = Body(...)):
                 raise HTTPException(
                     409,
                     "项目在别处已被修改，请刷新后重试（本次修改未生效）。")
-        return await asyncio.to_thread(_update_project_body, pid, payload)
+        return await guard.run(_update_project_body, pid, payload)
 
 
 def _update_project_body(pid: str, payload: dict):
@@ -390,6 +475,8 @@ def _update_project_body(pid: str, payload: dict):
             p.questions = [Question(**q) for q in payload["questions"]]
         except (TypeError, ValueError) as exc:
             raise HTTPException(422, "题目或作答区域格式不正确。") from exc
+        if len({q.id for q in p.questions}) != len(p.questions) or any(not q.id.strip() for q in p.questions):
+            raise HTTPException(422, "题目标识为空或重复，无法区分关联成绩。")
         if any(q.id in p.deleted_question_ids for q in p.questions):
             raise HTTPException(409, "题目已删除，请重新打开考试后编辑")
     p.pages_per_student = max(1, int(p.pages_per_student))
@@ -426,6 +513,16 @@ def _update_project_body(pid: str, payload: dict):
         p.group_version = int(getattr(p, "group_version", 0) or 0) + 1
     if isinstance(payload.get("questions"), list):
         for q in p.questions:
+            if (not 1 <= q.index <= 999 or not 1 <= q.sub_count <= 100
+                    or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                               and math.isfinite(v) and v > 0 for v in (q.full_score, q.step))
+                    or q.step > q.full_score):
+                raise HTTPException(422, f"第 {q.index} 题：题号应为 1–999，小题数应为 1–100，满分和分度值须为正数，且分度值不能大于满分。")
+            if q.bubble:
+                try:
+                    bubble.BubbleOptions.model_validate(q.bubble)
+                except ValueError as exc:
+                    raise HTTPException(422, f"第 {q.index} 题填涂设置无效：{exc}") from exc
             # regions 页码相对每份卷，page_regions 的键则为 PDF 绝对页码。
             if (any(not 0 <= r.page < p.pages_per_student for r in q.regions)
                     or any(i < 0 or (p.page_count and i >= p.page_count) for i in q.page_regions)):
@@ -439,28 +536,34 @@ def _update_project_body(pid: str, payload: dict):
 
 @app.delete("/api/projects/{pid}")
 async def delete_project(pid: str):
-    _project(pid)
-    if grading.get_job(pid).running:
-        raise HTTPException(409, "批阅进行中，请先停止任务")
-    store.delete_project(pid)
-    grading.JOB.pop(pid, None)
-    return {"ok": True}
+    def work():
+        _project(pid)
+        if grading.get_job(pid).running:
+            raise HTTPException(409, "批阅进行中，请先停止任务")
+        store.delete_project(pid)
+        grading.JOB.pop(pid, None)
+        return {"ok": True}
+    async with _commit_guard(pid) as guard:
+        return await guard.run(work)
 
 
 @app.delete("/api/projects/{pid}/questions/{qid}")
 async def delete_question(pid: str, qid: str):
-    p = _project(pid)
-    if grading.get_job(pid).running:
-        raise HTTPException(409, "批阅进行中，请先停止任务")
-    if qid in p.deleted_question_ids:
+    def work():
+        p = _project(pid)
+        if grading.get_job(pid).running:
+            raise HTTPException(409, "批阅进行中，请先停止任务")
+        if qid in p.deleted_question_ids:
+            return {"ok": True}
+        if not any(q.id == qid for q in p.questions):
+            raise HTTPException(404, "题目不存在")
+        p.questions = [q for q in p.questions if q.id != qid]
+        p.deleted_question_ids.append(qid)
+        store.save_project(p)
+        grading.JOB.pop(pid, None)
         return {"ok": True}
-    if not any(q.id == qid for q in p.questions):
-        raise HTTPException(404, "题目不存在")
-    p.questions = [q for q in p.questions if q.id != qid]
-    p.deleted_question_ids.append(qid)
-    store.save_project(p)
-    grading.JOB.pop(pid, None)
-    return {"ok": True}
+    async with _commit_guard(pid) as guard:
+        return await guard.run(work)
 
 
 @app.post("/api/projects/{pid}/paper")
@@ -488,8 +591,8 @@ async def upload_paper(pid: str, file: UploadFile, force: bool = Query(default=F
     # 同一事件循环线程里其它请求可以重入，等于没锁。
     # 现在统一走 _commit_guard（纯 asyncio.Lock），
     # 等待 to_thread 期间锁仍持有，其它协程排队。
-    async with _commit_guard(pid):
-        return await asyncio.to_thread(_run)
+    async with _commit_guard(pid) as guard:
+        return await guard.run(_run)
 
 
 @app.post("/api/projects/{pid}/photos")
@@ -500,8 +603,8 @@ async def upload_photos(pid: str, files: list[UploadFile], force: bool = Query(d
             p, lambda path: pdfops.photos_to_pdf([f.file for f in files], path),
             force=force)
 
-    async with _commit_guard(pid):
-        return await asyncio.to_thread(_run)
+    async with _commit_guard(pid) as guard:
+        return await guard.run(_run)
 
 
 # ---------------- 试卷 / 答案 / AI 生成答案 ----------------
@@ -517,16 +620,24 @@ async def upload_exam(pid: str, file: UploadFile):
     与 /paper（答题卡）分开存放：答题卡是学生作答的载体，
     试卷是印有题干的材料，两者可以是不同文件。
     """
-    p = _project(pid)
+    # Parsing Word/PDF/image is CPU-bound; keep it off the API event loop.
+    raw = await asyncio.to_thread(file.file.read)
     name = (file.filename or "").lower()
     supported = (name.endswith(".pdf") or name.endswith(".docx")
                  or name.endswith(".doc") or name.endswith((".jpg", ".jpeg", ".png")))
     if not supported:
         raise HTTPException(400, "请上传 PDF、Word（.docx）或图片")
+    def work():
+        return _save_exam(pid, name, raw)
+    async with _commit_guard(pid) as guard:
+        return await guard.run(work)
+
+
+def _save_exam(pid: str, name: str, raw: bytes):
+    p = _project(pid)
     directory = store.project_dir(pid)
     target = directory / "exam.pdf"
     try:
-        raw = file.file.read()
         if not raw:
             raise ValueError("文件为空")
         if name.endswith((".docx", ".doc")):
@@ -573,32 +684,35 @@ async def region_check(pid: str, payload: dict = Body(default={})):
     """
     from . import layout_check
 
-    p = _project(pid)
-    page = int(payload.get("page", 0) or 0)
-    areas = payload.get("areas")
-    if not isinstance(areas, list) or not areas:
-        areas = []
-        for q in p.questions:
-            rg = q.page_regions.get(page) if q.page_regions else None
-            if rg is None:
-                rg = next((r for r in q.regions if r.page == page), None)
-            if rg is None:
-                continue
-            areas.append({"index": q.index,
-                          "bbox": [round(rg.x * 1000, 1), round(rg.y * 1000, 1),
-                                   round((rg.x + rg.w) * 1000, 1),
-                                   round((rg.y + rg.h) * 1000, 1)]})
-    if not areas:
-        raise HTTPException(400, "没有可核对的区域")
-    for area in areas:
-        box = area.get("bbox") if isinstance(area, dict) else None
-        if not (isinstance(box, list) and len(box) == 4
-                and all(type(v) in (int, float) for v in box)
-                and 0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000):
-            raise HTTPException(422, "作答区域须使用 0–1000 范围内的左、上、右、下坐标，且宽高必须大于零。")
+    def prepare():
+        p = _project(pid)
+        page = int(payload.get("page", 0) or 0)
+        areas = payload.get("areas")
+        if not isinstance(areas, list) or not areas:
+            areas = []
+            for q in p.questions:
+                rg = q.page_regions.get(page) if q.page_regions else None
+                if rg is None:
+                    rg = next((r for r in q.regions if r.page == page), None)
+                if rg is None:
+                    continue
+                areas.append({"index": q.index,
+                              "bbox": [round(rg.x * 1000, 1), round(rg.y * 1000, 1),
+                                       round((rg.x + rg.w) * 1000, 1),
+                                       round((rg.y + rg.h) * 1000, 1)]})
+        if not areas:
+            raise HTTPException(400, "没有可核对的区域")
+        for area in areas:
+            box = area.get("bbox") if isinstance(area, dict) else None
+            if not (isinstance(box, list) and len(box) == 4
+                    and all(type(v) in (int, float) for v in box)
+                    and 0 <= box[0] < box[2] <= 1000 and 0 <= box[1] < box[3] <= 1000):
+                raise HTTPException(422, "作答区域须使用 0–1000 范围内的左、上、右、下坐标，且宽高必须大于零。")
+        return p, page, areas
+    p, page, areas = await asyncio.to_thread(prepare)
 
     try:
-        image = pdfops.render_page_png(p.paper_file, page, dpi=145)
+        image = await asyncio.to_thread(pdfops.render_page_png, p.paper_file, page, 145)
     except Exception as exc:
         raise HTTPException(400, f"无法渲染页面：{exc}")
 
@@ -616,53 +730,17 @@ async def region_check(pid: str, payload: dict = Body(default={})):
 
 @app.get("/api/projects/{pid}/answer-state")
 async def answer_state(pid: str):
-    """按钮状态：AI 生成答案是否可用。
-
-    == round55：题干缺失时，即使已用文档答案也要放行 ==
-    #
-    # 实测问题（项目 44）：用户用「② 上传答案解析」导入后，
-    # answer_source 变成 document，于是 ③ 被永久禁用。
-    # 但那份答案解析只提供了评分规则，**题干是空的**（只有「31．」这种题号残片），
-    # 用户就再也没有办法补题干。
-    #
-    # 现在的规则：
-    #   · 非选择题里有题干明显缺失（空 / 少于 30 字）-> 仍然允许 AI 生成，
-    #     但明确提示「只会补题干，评分规则不会被覆盖」
-    #   · 题干都齐全时，保持原规则（文档答案优先，禁用 AI 生成）
-    """
-    p = _project(pid)
-    has_exam = bool(p.exam_file and Path(p.exam_file).exists())
-
-    def stem_missing(q) -> bool:
-        from . import bubble as _bubble
-        if (q.question_type or p.question_type) == _bubble.QUESTION_TYPE:
-            return False          # 选择题不需要题干
-        return len((q.prompt or "").strip()) < 30
-
-    need_stem = [q.index for q in p.questions if stem_missing(q)]
-
-    if not has_exam:
-        return {"answer_source": p.answer_source, "has_exam": False,
-                "ai_generate_enabled": False,
-                "reason": "请先上传试卷（按钮 1）",
-                "missing_stem": need_stem}
-
-    if p.answer_source == "document":
-        if need_stem:
-            return {"answer_source": p.answer_source, "has_exam": True,
-                    "ai_generate_enabled": True,
-                    "reason": (f"第 {'、'.join(str(i) for i in need_stem)} 题缺少题干，"
-                               "可以用 AI 从试卷补齐题干；评分规则仍以已导入的文档为准"),
-                    "missing_stem": need_stem,
-                    "only_fill_stem": True}
-        return {"answer_source": p.answer_source, "has_exam": True,
-                "ai_generate_enabled": False,
-                "reason": "已使用上传的答案解析，AI 生成已停用",
-                "missing_stem": []}
-
-    return {"answer_source": p.answer_source, "has_exam": True,
-            "ai_generate_enabled": True, "reason": "",
-            "missing_stem": need_stem}
+    """答案来源在确认写入后锁定；仍可继续手动编辑题干和规则。"""
+    def work():
+        p = _project(pid)
+        has_exam = bool(p.exam_file and Path(p.exam_file).exists())
+        if p.answer_source == "document":
+            reason = "已使用上传的答案，不能再由 AI 生成答案。"
+        else:
+            reason = "" if has_exam else "请先点击「② 上传试卷」。"
+        return {"answer_source": p.answer_source, "has_exam": has_exam,
+                "ai_generate_enabled": not reason, "reason": reason}
+    return await asyncio.to_thread(work)
 
 
 def _draft_warnings(draft, q, *, others: dict[int, str] | None = None) -> list[str]:
@@ -772,8 +850,22 @@ def _looks_copied(a: str, b: str) -> bool:
     return len(shared) >= 3 and len(shared) / len(pa) >= 0.6
 
 
-def _save_confirmed_drafts(pid: str, p, payload: dict, only: set[int] | None,
-                           fill_stem_only: bool) -> dict:
+def _draft_index(value) -> int:
+    if isinstance(value, str) and value.strip().isdecimal() and len(value.strip()) <= 5:
+        value = int(value)
+    if type(value) is not int or not 1 <= value <= 999:
+        raise HTTPException(400, "草稿题号应为 1–999 的整数。")
+    return value
+
+
+def _check_draft_targets(p, selected: set[int]) -> None:
+    # 不同页可以有相同题号，但按题号确认的答案不能自动套到多道题上。
+    for index in selected:
+        if sum(q.index == index for q in p.questions) != 1:
+            raise HTTPException(400, f"第 {index} 题不存在或题号重复，请先核对题号。")
+
+
+def _save_confirmed_drafts(p, payload: dict, only: set[int] | None) -> dict:
     """把用户核对并提交的草稿内容写入项目，**不调用任何模型**。
 
     请求体里 `drafts` 是前端在草稿阶段拿到、用户核对/编辑后的内容：
@@ -790,18 +882,12 @@ def _save_confirmed_drafts(pid: str, p, payload: dict, only: set[int] | None,
     by_index: dict[int, dict] = {}
     for item in drafts:
         if not isinstance(item, dict):
-            continue
-        try:
-            idx = int(item.get("index"))
-        except (TypeError, ValueError):
-            continue
+            raise HTTPException(400, "草稿格式不正确。")
+        idx = _draft_index(item.get("index"))
+        if idx in by_index:
+            raise HTTPException(400, f"第 {idx} 题草稿重复，请核对后提交。")
         by_index[idx] = item
-    if not by_index:
-        raise HTTPException(400, "提交的草稿里没有可识别的题号")
-
-    unknown = sorted(set(by_index) - {q.index for q in p.questions})
-    if unknown:
-        raise HTTPException(400, f"提交的草稿包含项目里不存在的题号：{unknown}")
+    _check_draft_targets(p, set(by_index))
 
     problems: list[str] = []
     questions = []
@@ -847,12 +933,10 @@ def _save_confirmed_drafts(pid: str, p, payload: dict, only: set[int] | None,
         changes = {}
         if not prompt_blank:
             changes["prompt"] = prompt_text
-        # document 来源的「只补题干」模式：不覆盖文档提供的权威内容
-        if not fill_stem_only:
-            if not reference_blank:
-                changes["reference"] = reference_text
-            if not rubric_blank:
-                changes["rubric"] = rubric_text
+        if not reference_blank:
+            changes["reference"] = reference_text
+        if not rubric_blank:
+            changes["rubric"] = rubric_text
         if changes:
             q = q.model_copy(update=changes)
             applied.append({"index": q.index,
@@ -867,15 +951,11 @@ def _save_confirmed_drafts(pid: str, p, payload: dict, only: set[int] | None,
     if not applied:
         raise HTTPException(400, "没有可写入的题目（可能未勾选任何题）")
 
-    new_source = p.answer_source if fill_stem_only else "ai"
-    p = p.model_copy(update={"questions": questions, "answer_source": new_source})
+    p = p.model_copy(update={"questions": questions, "answer_source": "ai"})
     store.save_project(p)
 
-    notice = "已按你核对的内容写入。"
-    if fill_stem_only:
-        notice += "（本次只补题干，参考答案与评分规则仍以已导入的文档为准）"
     return {"ok": True, "mode": "confirmed", "applied": applied,
-            "answer_source": new_source, "notice": notice}
+            "answer_source": "ai", "notice": "已按你核对的内容写入。"}
 
 
 @app.post("/api/projects/{pid}/answer/generate")
@@ -898,25 +978,10 @@ async def generate_answers(pid: str, payload: dict = Body(default={})):
     在没有可信的人工核对之前，草稿绝不进入正式配置。
     """
     p = _project(pid)
-    # == round55：document 来源也允许「只补题干」 ==
-    #
-    # 项目 44 的实测场景：文档答案只给了评分规则，题干是空的。
-    # 若这里直接 409，用户就永远补不上题干。
-    # 因此：document 来源时，只在题干缺失的题目上补 prompt，
-    # **不覆盖已有 rubric / reference**（文档答案优先）。
-    fill_stem_only = False
     if p.answer_source == "document":
-        def _stem_missing(q) -> bool:
-            from . import bubble as _bubble
-            if (q.question_type or p.question_type) == _bubble.QUESTION_TYPE:
-                return False
-            return len((q.prompt or "").strip()) < 30
-
-        if not any(_stem_missing(q) for q in p.questions):
-            raise HTTPException(409, "已使用上传的答案解析，不能再由 AI 生成。如需改用 AI 生成，请先清除已导入的答案。")
-        fill_stem_only = True
+        raise HTTPException(409, "已使用上传的答案，不能再由 AI 生成答案。")
     if not p.exam_file or not Path(p.exam_file).exists():
-        raise HTTPException(400, "请先上传试卷（按钮 1）")
+        raise HTTPException(400, "请先点击「② 上传试卷」。")
     if grading.get_job(pid).running:
         raise HTTPException(409, "批阅进行中，请先停止任务")
 
@@ -940,15 +1005,20 @@ async def generate_answers(pid: str, payload: dict = Body(default={})):
     # 用户可只勾选部分题目写入；未提供则写入全部已生成的题
     only_raw = payload.get("only")
     only: set[int] | None = None
-    if isinstance(only_raw, list):
-        try:
-            only = {int(x) for x in only_raw}
-        except (TypeError, ValueError):
-            only = None
+    if only_raw is not None:
+        if not isinstance(only_raw, list):
+            raise HTTPException(400, "请核对要写入的题号列表。")
+        only = {_draft_index(x) for x in only_raw}
 
     # ---- 第二段：直接按提交的草稿内容写入，不调模型 ----
     if confirm:
-        return _save_confirmed_drafts(pid, p, payload, only, fill_stem_only)
+        def confirm_drafts():
+            current = _project(pid)
+            if current != p or grading.get_job(pid).running:
+                raise HTTPException(409, "项目已更新或正在批阅，请刷新后再提交。")
+            return _save_confirmed_drafts(current, payload, only)
+        async with _commit_guard(pid) as guard:
+            return await guard.run(confirm_drafts)
 
     # ---- 第一段：生成草稿 ----
     # 让 answer_generate 用试卷文件读取；它读的是 project.paper_file，
@@ -1082,12 +1152,10 @@ async def import_answers(pid: str, files: list[UploadFile] | None = File(default
                          confirm: bool = Form(default=False),
                          drafts: str = Form(default=""),
                          token: str = Form(default="")):
-    """按钮 2：上传答案解析文档，提取标准答案与评分规则（权威来源）。
-
-    一旦成功导入，answer_source 标记为 document，按钮 3（AI 生成）随即禁用，
-    避免两个来源互相覆盖。
-    """
+    """③ 上传答案：提取标准答案与评分规则供用户核对。"""
     p = _project(pid)
+    if p.answer_source == "ai":
+        raise HTTPException(409, "已使用 AI 生成答案，不能再上传答案。")
     if grading.get_job(pid).running:
         raise HTTPException(409, "批阅进行中，请先停止任务")
 
@@ -1097,7 +1165,7 @@ async def import_answers(pid: str, files: list[UploadFile] | None = File(default
 
     payloads: list[tuple[str, bytes]] = []
     for f in files[:answer_import.MAX_PAGES]:
-        raw = f.file.read()
+        raw = await asyncio.to_thread(f.file.read)
         if not raw:
             continue
         payloads.append((f.filename or "", raw))
@@ -1105,7 +1173,7 @@ async def import_answers(pid: str, files: list[UploadFile] | None = File(default
         raise HTTPException(400, "上传的文件为空")
 
     try:
-        pages = answer_import.read_pages(payloads)
+        pages = await asyncio.to_thread(answer_import.read_pages, payloads)
     except Exception as exc:
         raise HTTPException(400, f"文档读取失败：{exc}")
 
@@ -1120,26 +1188,28 @@ async def import_answers(pid: str, files: list[UploadFile] | None = File(default
     #
     # 因此这里直接读 XML 表格结构做行列配对——确定性、不经模型。
     # 结构不明确就**明确告诉用户读不出来**，请其手工录入，绝不猜。
-    table_keys: dict[int, dict] = {}
-    table_notes: list[str] = []
-    for q in p.questions:
-        if (q.question_type or p.question_type) != bubble.QUESTION_TYPE:
-            continue
-        if not (1 <= q.sub_count <= 100):
-            continue
-        for fname, raw in payloads:
-            if not docx_import.is_docx(fname):
+    def extract_docx():
+        keys: dict[int, dict] = {}
+        notes: list[str] = []
+        for q in p.questions:
+            if (q.question_type or p.question_type) != bubble.QUESTION_TYPE:
                 continue
-            got = docx_table.extract(
-                raw, start_index=q.index, sub_count=q.sub_count,
-                option_count=int((q.bubble or {}).get("option_count") or 4))
-            if got.ok:
-                table_keys[q.index] = got.answers
-                table_notes.append(
-                    f"第 {q.index} 题：从表格读取到 {len(got.answers)} 个选择题答案")
-            else:
-                table_notes.append(f"第 {q.index} 题：{got.reason}（需手工录入）")
-            break
+            if not (1 <= q.sub_count <= 100):
+                continue
+            for fname, raw in payloads:
+                if not docx_import.is_docx(fname):
+                    continue
+                got = docx_table.extract(
+                    raw, start_index=q.index, sub_count=q.sub_count,
+                    option_count=int((q.bubble or {}).get("option_count") or 4))
+                if got.ok:
+                    keys[q.index] = got.answers
+                    notes.append(f"第 {q.index} 题：从表格读取到 {len(got.answers)} 个选择题答案")
+                else:
+                    notes.append(f"第 {q.index} 题：{got.reason}（需手工录入）")
+                break
+        return keys, notes
+    table_keys, table_notes = await asyncio.to_thread(extract_docx)
 
     client = ModelClient()
     try:
@@ -1187,7 +1257,7 @@ async def import_answers(pid: str, files: list[UploadFile] | None = File(default
         try:
             from . import exam_text as _exam_text
 
-            _ex = _exam_text.extract(p.exam_file)
+            _ex = await asyncio.to_thread(_exam_text.extract, p.exam_file)
             if _ex.ok:
                 for idx, item in draft_by_index.items():
                     if len((item.get("prompt") or "").strip()) >= 30:
@@ -1209,7 +1279,10 @@ async def import_answers(pid: str, files: list[UploadFile] | None = File(default
         for k in [k for k, v in _IMPORT_DRAFTS.items() if v[2] < now]:
             _IMPORT_DRAFTS.pop(k, None)
         drafts_sorted = sorted(draft_by_index.values(), key=lambda x: x["index"])
-        _IMPORT_DRAFTS[token] = (pid, drafts_sorted, now + _IMPORT_DRAFT_TTL)
+        # 留存解析时的题目，防止旧草稿写入后来复用该题号的新题或覆盖新答案。
+        originals = {q.index: q for q in p.questions}
+        cached_rows = [dict(row, _original=originals.get(row['index'])) for row in drafts_sorted]
+        _IMPORT_DRAFTS[token] = (pid, cached_rows, now + _IMPORT_DRAFT_TTL)
         return {
             "ok": True,
             "mode": "draft",
@@ -1252,34 +1325,54 @@ async def confirm_import(pid: str, payload: dict = Body(...)):
     # 因此确认阶段单独给一个 JSON 接口：只传 token + 用户编辑后的草稿，
     # **不重传文件、不重新解析、不调模型**。
     """
+    async with _commit_guard(pid) as guard:
+        return await guard.run(_confirm_import, pid, payload)
+
+
+def _confirm_import(pid: str, payload: dict):
     p = _project(pid)
     if grading.get_job(pid).running:
         raise HTTPException(409, "批阅进行中，请先停止任务")
-
+    if p.answer_source == "ai":
+        raise HTTPException(409, "已使用 AI 生成答案，不能再上传答案。")
     token = str(payload.get("token") or "").strip()
     cached = _IMPORT_DRAFTS.get(token)
+    if cached and cached[2] <= time.monotonic():
+        _IMPORT_DRAFTS.pop(token, None)
+        cached = None
     if not cached or cached[0] != pid:
         raise HTTPException(400, "草稿已过期或不存在，请重新上传答案解析文档。")
 
     base_drafts = {int(d["index"]): dict(d) for d in cached[1]}
+    originals = {idx: row.pop('_original') for idx, row in base_drafts.items() if '_original' in row}
     drafts_in = payload.get("drafts")
+    if 'drafts' in payload and not isinstance(drafts_in, list):
+        raise HTTPException(400, "草稿格式不正确。")
+    selected_indices = None
     if isinstance(drafts_in, list):
+        selected_indices = set()
         for item in drafts_in:
             if not isinstance(item, dict):
-                continue
-            try:
-                idx = int(item.get("index"))
-            except (TypeError, ValueError):
-                continue
-            if idx in base_drafts:
-                base_drafts[idx].update(item)
-    _IMPORT_DRAFTS.pop(token, None)
+                raise HTTPException(400, "草稿格式不正确。")
+            idx = _draft_index(item.get("index"))
+            if idx not in base_drafts or idx in selected_indices:
+                raise HTTPException(400, f"第 {idx} 题草稿不存在或重复。")
+            selected_indices.add(idx)
+            base_drafts[idx].update(item)
 
+    _check_draft_targets(p, set(base_drafts) if selected_indices is None else selected_indices)
     updated_qs = []
     applied = []
+    problems = []
     for q in p.questions:
         item = base_drafts.get(q.index)
-        if item is None:
+        if item is None or (selected_indices is not None and q.index not in selected_indices):
+            updated_qs.append(q)
+            continue
+        if q.index in originals and originals[q.index] != q:
+            raise HTTPException(409, f"第 {q.index} 题已更改，请重新导入答案。")
+        if str(item.get("answer_key") or "").strip() and (q.question_type or p.question_type) != bubble.QUESTION_TYPE:
+            problems.append(f"第 {q.index} 题不是填涂型选择题")
             updated_qs.append(q)
             continue
         changes = {}
@@ -1294,7 +1387,15 @@ async def confirm_import(pid: str, payload: dict = Body(...)):
             changes["rubric"] = rub_v
         key_v = str(item.get("answer_key") or "").strip()
         if key_v:
-            changes["bubble"] = {**(q.bubble or {}), "answer_key": key_v}
+            try:
+                options = bubble.BubbleOptions.model_validate(q.bubble or {})
+                canonical = answer_key.canonical(key_v, start_index=q.index, sub_count=q.sub_count,
+                                                 option_count=options.option_count)
+            except ValueError as exc:
+                problems.append(f"第 {q.index} 题：{exc}")
+                updated_qs.append(q)
+                continue
+            changes["bubble"] = {**(q.bubble or {}), "answer_key": canonical}
         if changes:
             q = q.model_copy(update=changes)
             applied.append({"index": q.index,
@@ -1303,8 +1404,13 @@ async def confirm_import(pid: str, payload: dict = Body(...)):
                             "rubric": bool(rub_v.strip()),
                             "answer_key": bool(key_v)})
         updated_qs.append(q)
+    if problems:
+        raise HTTPException(400, "以下填涂答案无效，尚未写入：" + "；".join(problems))
+    if not applied:
+        raise HTTPException(400, "没有可写入的答案，请检查草稿。")
     p = p.model_copy(update={"questions": updated_qs, "answer_source": "document"})
     store.save_project(p)
+    _IMPORT_DRAFTS.pop(token, None)
     return {"ok": True, "mode": "confirmed", "applied": applied,
             "missing": sorted({q.index for q in p.questions} - set(base_drafts)),
             "answer_source": "document"}
@@ -1313,33 +1419,45 @@ async def confirm_import(pid: str, payload: dict = Body(...)):
 @app.post("/api/projects/{pid}/questions/{qid}/answer-key/preview")
 async def preview_answer_key(pid: str, qid: str, payload: dict = Body(...)):
     """解析用户录入的选择题答案，返回预览与校验结果（不写库）。"""
-    p = _project(pid)
-    q = next((x for x in p.questions if x.id == qid), None)
-    if q is None:
-        raise HTTPException(404, "题目不存在")
-    if (q.question_type or p.question_type) != bubble.QUESTION_TYPE:
-        raise HTTPException(400, "这不是填涂型选择题")
+    def work():
+        p = _project(pid)
+        q = next((x for x in p.questions if x.id == qid), None)
+        if q is None:
+            raise HTTPException(404, "题目不存在")
+        if (q.question_type or p.question_type) != bubble.QUESTION_TYPE:
+            raise HTTPException(400, "这不是填涂型选择题")
 
-    text = str(payload.get("text") or "")
-    parsed = answer_key.parse(text, start_index=q.index,
-                              sub_count=max(1, q.sub_count),
-                                                        option_count=int((q.bubble or {}).get("option_count") or 4))
-    current = _current_key(p, q)
-    return {
-        "ok": parsed.ok,
-        "answers": parsed.answers,
-        "errors": parsed.errors,
-        "warnings": parsed.warnings,
-        "changes": answer_key.diff(current, parsed.answers),
-        "expected_count": q.sub_count,
-        "got_count": len(parsed.answers),
-        "complete": parsed.ok and len(parsed.answers) == q.sub_count,
-    }
+        text = str(payload.get("text") or "")
+        try:
+            options = bubble.BubbleOptions.model_validate(q.bubble or {})
+        except ValueError as exc:
+            raise HTTPException(422, f"题目填涂设置无效，请先修正：{exc}") from exc
+        if not 1 <= q.index <= 999 or not 1 <= q.sub_count <= 100:
+            raise HTTPException(422, "请先修正题号（1–999）和小题数（1–100），再录入答案。")
+        parsed = answer_key.parse(text, start_index=q.index, sub_count=q.sub_count,
+                                  option_count=options.option_count)
+        current = _current_key(p, q)
+        return {
+            "ok": parsed.ok,
+            "answers": parsed.answers,
+            "errors": parsed.errors,
+            "warnings": parsed.warnings,
+            "changes": answer_key.diff(current, parsed.answers),
+            "expected_count": q.sub_count,
+            "got_count": len(parsed.answers),
+            "complete": parsed.ok and len(parsed.answers) == q.sub_count,
+        }
+    return await asyncio.to_thread(work)
 
 
 @app.post("/api/projects/{pid}/questions/{qid}/answer-key/apply")
 async def apply_answer_key(pid: str, qid: str, payload: dict = Body(...)):
     """确认写入选择题答案。**不完整就拒绝**，绝不默认按空白答错。"""
+    async with _commit_guard(pid) as guard:
+        return await guard.run(_apply_answer_key, pid, qid, payload)
+
+
+def _apply_answer_key(pid: str, qid: str, payload: dict):
     p = _project(pid)
     q = next((x for x in p.questions if x.id == qid), None)
     if q is None:
@@ -1350,9 +1468,14 @@ async def apply_answer_key(pid: str, qid: str, payload: dict = Body(...)):
         raise HTTPException(409, "批阅进行中，请先停止任务")
 
     text = str(payload.get("text") or "")
-    parsed = answer_key.parse(text, start_index=q.index,
-                              sub_count=max(1, q.sub_count),
-                                                        option_count=int((q.bubble or {}).get("option_count") or 4))
+    try:
+        options = bubble.BubbleOptions.model_validate(q.bubble or {})
+    except ValueError as exc:
+        raise HTTPException(422, f"题目填涂设置无效，请先修正：{exc}") from exc
+    if not 1 <= q.index <= 999 or not 1 <= q.sub_count <= 100:
+        raise HTTPException(422, "请先修正题号（1–999）和小题数（1–100），再录入答案。")
+    parsed = answer_key.parse(text, start_index=q.index, sub_count=q.sub_count,
+                              option_count=options.option_count)
     if parsed.errors:
         # 有错误就不写，把问题原样返回，让用户改
         raise HTTPException(400, "；".join(parsed.errors))
@@ -1363,7 +1486,9 @@ async def apply_answer_key(pid: str, qid: str, payload: dict = Body(...)):
     # 按题目小题顺序拼成 bubble.answer_key 期望的逗号格式
     ordered = [parsed.answers[q.index + i] for i in range(q.sub_count)]
     updated = q.model_copy(update={
-        "bubble": {**(q.bubble or {}), "answer_key": ", ".join(ordered)},
+        "bubble": {**(q.bubble or {}), "answer_key": answer_key.canonical(text, start_index=q.index,
+                                                                          sub_count=q.sub_count,
+                                                                          option_count=options.option_count)},
     })
     p = p.model_copy(update={
         "questions": [updated if x.id == qid else x for x in p.questions],
@@ -1388,12 +1513,15 @@ def _current_key(p, q) -> dict[int, str]:
 @app.post("/api/projects/{pid}/answer/clear")
 async def clear_answers(pid: str):
     """清除答案来源标记，让用户可以在「文档答案」与「AI 生成」之间切换。"""
-    p = _project(pid)
-    if grading.get_job(pid).running:
-        raise HTTPException(409, "批阅进行中，请先停止任务")
-    p = p.model_copy(update={"answer_source": ""})
-    store.save_project(p)
-    return {"ok": True, "answer_source": ""}
+    def work():
+        p = _project(pid)
+        if grading.get_job(pid).running:
+            raise HTTPException(409, "批阅进行中，请先停止任务")
+        p = p.model_copy(update={"answer_source": ""})
+        store.save_project(p)
+        return {"ok": True, "answer_source": ""}
+    async with _commit_guard(pid) as guard:
+        return await guard.run(work)
 
 
 @app.post("/api/projects/{pid}/unblock")
@@ -1408,6 +1536,11 @@ async def unblock_project(pid: str, payload: dict = Body(default={})):
     # 这个接口是显式的解封入口。要求调用方明确表态（confirmed=true），
     # 避免前端误触发。
     """
+    async with _commit_guard(pid) as guard:
+        return await guard.run(_unblock_project, pid, payload)
+
+
+def _unblock_project(pid: str, payload: dict):
     p = _project(pid)
     if not p.blocked_reason:
         return {"ok": True, "blocked": False, "message": "项目未处于阻断状态"}
@@ -1784,26 +1917,31 @@ def _import_paper(p: ProjectMeta, write_pdf, *, force: bool = False):
 
 @app.get("/api/projects/{pid}/paper.pdf")
 async def get_paper(pid: str):
-    p = _project(pid)
-    if not p.paper_file:
-        raise HTTPException(404, "未上传")
-    if not Path(p.paper_file).is_file():
-        raise HTTPException(404, "答题卡文件不存在，请重新上传。")
-    return FileResponse(p.paper_file, media_type="application/pdf")
+    def find():
+        p = _project(pid)
+        if not p.paper_file:
+            raise HTTPException(404, "未上传")
+        if not Path(p.paper_file).is_file():
+            raise HTTPException(404, "答题卡文件不存在，请重新上传。")
+        return p.paper_file
+    return FileResponse(await asyncio.to_thread(find), media_type="application/pdf")
 
 
 @app.get("/api/projects/{pid}/page/{idx}.png")
 async def page_png(pid: str, idx: int, dpi: int = Query(110, ge=60, le=300)):
-    p = _project(pid)
-    if not p.paper_file:
-        raise HTTPException(404, "未上传")
+    def resolve():
+        p = _project(pid)
+        if not p.paper_file:
+            raise HTTPException(404, "未上传")
+        return p.paper_file
+    paper_file = await asyncio.to_thread(resolve)
     try:
         # == 2026-12-10：页面预览也放进线程 ==
         #
         # 验收者 vf-251 实测：这个路由仍同步渲染，单页 @145dpi 心跳间隙
         # 中位 298.3ms、最坏 316.4ms。它明确说过「不要宣称所有预览卡顿已去」。
         # 现在改用 to_thread，与判分链路的渲染一样不占主线程。
-        data = await asyncio.to_thread(pdfops.render_page_png, p.paper_file, idx, dpi)
+        data = await asyncio.to_thread(pdfops.render_page_png, paper_file, idx, dpi)
     except IndexError:
         raise HTTPException(404, "页码超出范围")
     return Response(content=data, media_type="image/png",
@@ -1839,9 +1977,11 @@ def _pairing_paper(pid: str, expected: str | None = None) -> tuple[ProjectMeta, 
 
 @app.get("/api/projects/{pid}/pair-cards")
 async def pairing_metadata(pid: str):
-    project, _, revision = _pairing_paper(pid)
-    return {"revision": revision, "page_count": project.page_count,
-            "pages_per_student": max(2, project.pages_per_student)}
+    def work():
+        project, _, revision = _pairing_paper(pid)
+        return {"revision": revision, "page_count": project.page_count,
+                "pages_per_student": max(2, project.pages_per_student)}
+    return await asyncio.to_thread(work)
 
 
 def _group_size(project: ProjectMeta, request: PairingRequest) -> int:
@@ -2558,31 +2698,72 @@ class _commit_guard:
     def __init__(self, pid: str):
         self.pid = pid
         self._lock: asyncio.Lock | None = None
-        self._pending_task: asyncio.Task | None = None
+        self._pending_tasks: set[asyncio.Task] = set()
 
     def track(self, task: asyncio.Task) -> None:
-        """登记一个正在 to_thread 里跑写事务的任务，退出时先等它结束。"""
-        self._pending_task = task
+        """登记正在工作线程里执行写事务的任务，退出时先等它结束。"""
+        self._pending_tasks.add(task)
+
+    async def _drain_pending(self) -> bool:
+        """Wait for every registered worker, including across cancellations.
+
+        ``asyncio.wait`` does not cancel the worker tasks.  Keep draining if
+        our own waiter is cancelled again, and consume worker exceptions so
+        they cannot surface as unhandled-task warnings.
+        """
+        interrupted = False
+        try:
+            while True:
+                pending = [t for t in tuple(self._pending_tasks) if not t.done()]
+                if not pending:
+                    break
+                try:
+                    await asyncio.wait(pending)
+                except asyncio.CancelledError:
+                    interrupted = True
+                    continue
+        finally:
+            for task in tuple(self._pending_tasks):
+                if task.done() and not task.cancelled():
+                    try:
+                        task.exception()
+                    except BaseException:
+                        pass
+        return interrupted
+
+    async def run(self, fn, /, *args, **kwargs):
+        """在受保护的工作线程里执行写事务。
+
+        Cancelling ``await asyncio.to_thread(...)`` does not stop the worker
+        thread.  Shield the worker task and, when cancelled, keep holding the
+        project lock until that thread has actually returned.  Repeated
+        cancellations must not release the barrier early.
+        """
+        task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+        self.track(task)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await self._drain_pending()
+            raise
 
     async def __aenter__(self):
         self._lock = _project_async_lock(self.pid)
         await self._lock.acquire()
-        self._pending_task = None
+        self._pending_tasks = set()
         return self
 
     async def __aexit__(self, *exc_info):
         try:
-            # 先等工作线程里的写事务收尾（正常情况它已经结束；
-            # 被取消时这里保证「取消不会让工作线程继续裸写」）
-            task = self._pending_task
-            if task is not None and not task.done():
-                try:
-                    await asyncio.shield(task)
-                except Exception:
-                    pass
+            # run() already drains its worker on cancellation.  Keep the same
+            # guarantee at the gate for any task registered via track(), even
+            # if cancellation arrives again during __aexit__.
+            interrupted = await self._drain_pending()
         finally:
             if self._lock is not None and self._lock.locked():
                 self._lock.release()
+        if interrupted:
+            raise asyncio.CancelledError
         return False
 
 
@@ -2652,12 +2833,38 @@ async def start_grade(pid: str, payload: dict = Body(default={})):
     if not any(q.regions for q in p.questions):
         raise HTTPException(400, "请先为至少一道题框选答案区域")
 
+    if grading.get_job(pid).running:
+        raise HTTPException(409, "已有批阅任务在运行")
+    existing = store.load_results(pid)
+    _lap("读已有成绩")
+    ids = payload.get("question_ids") or None
+    if ids is not None and (not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)):
+        raise HTTPException(422, "题目列表格式不正确。")
+    eligible = {q.id for q in p.questions if q.regions and (not ids or q.id in ids)}
+    if not eligible:
+        raise HTTPException(400, "所选题目没有可批阅的答案区域。")
+    # 补批筛选和首帧进度共用实际 PDF 页数；先确定补批范围，避免被无关题的配置阻断。
+    try:
+        _actual_pages = pdfops.page_count(p.paper_file)
+    except Exception:
+        _actual_pages = 0
+    if _actual_pages <= 0:
+        _actual_pages = p.page_count
+    _p_count = max(1, (_actual_pages + p.pages_per_student - 1) // max(1, p.pages_per_student))
+    failed_items = None
+    if payload.get("failed_only") is True:
+        failed_items = {(r.student_index, r.question_id) for r in existing
+                        if r.error and r.question_id in eligible and 0 <= r.student_index < _p_count}
+        if not failed_items:
+            raise HTTPException(400, "没有可补批的异常项")
+        ids = list({qid for _, qid in failed_items})
+
     # == 选择题答案键硬校验（2026-12-07，验收者 verifier31 要求）==
     #
     # 「30 道 × 2 分，错一个键会让同一小题在整批卷里被系统性误判。」
     # 因此批阅前必须确认：凡是本次要批的选择题，答案键都必须完整。
     # 不完整就拒绝整个批阅请求，**绝不默认按空白/答错处理**。
-    _picked = set(payload.get("question_ids") or [])
+    _picked = set(ids or [])
     # == 2026-12-11 修正（我的 bug）：预检必须在 _picked 定义之后 ==
     #
     # 上一版把这段插在 `_picked = ...` 之前，直接
@@ -2695,47 +2902,22 @@ async def start_grade(pid: str, payload: dict = Body(default={})):
             continue
         if (_q.question_type or p.question_type) != bubble.QUESTION_TYPE:
             continue
-        _raw = str((_q.bubble or {}).get("answer_key") or "").strip()
-        _tokens = [t.strip() for t in _raw.split(",") if t.strip()]
-        if not _tokens:
-            _bubble_problems.append(f"第 {_q.index} 题：选择题标准答案为空")
-        elif len(_tokens) != _q.sub_count:
-            _bubble_problems.append(
-                f"第 {_q.index} 题：标准答案 {len(_tokens)} 个，"
-                f"但题目设置 {_q.sub_count} 小题")
+        if not _q.regions:
+            continue
+        try:
+            _options = bubble.BubbleOptions.model_validate(_q.bubble)
+            if not _options.answer_key.strip():
+                _bubble_problems.append(f"第 {_q.index} 题：选择题标准答案为空")
+            else:
+                bubble.configured(p, _q)
+        except ValueError as exc:
+            _bubble_problems.append(f"第 {_q.index} 题：{exc}")
     if _bubble_problems:
         raise HTTPException(
             400,
             "以下选择题的答案键不完整，不能开始批阅（请先在题目设置里"
             "录入或核对标准答案）：" + "；".join(_bubble_problems))
 
-    job = grading.get_job(pid)
-    _lap("查 job")
-    if job.running:
-        raise HTTPException(409, "已有批阅任务在运行")
-    existing = store.load_results(pid)
-    _lap("读已有成绩")
-    ids = payload.get("question_ids") or None
-    failed_items = None
-    if payload.get("failed_only") is True:
-        eligible = {q.id for q in p.questions if q.regions and (not ids or q.id in ids)}
-        # == 2026-12-10：这里也必须用实际 PDF 页数 ==
-        #
-        # 验收者 vf-249 指出：我只改了下面的 _p_count，这里仍用 p.page_count。
-        # 补批时若元数据与实际页数不符，会被这个 count 过滤掉本就有效的失败项
-        # （条件 0 <= r.student_index < count）。
-        try:
-            _cnt_pages = pdfops.page_count(p.paper_file) if p.paper_file else 0
-        except Exception:
-            _cnt_pages = 0
-        if _cnt_pages <= 0:
-            _cnt_pages = p.page_count
-        count = max(1, (_cnt_pages + p.pages_per_student - 1) // max(1, p.pages_per_student))
-        failed_items = {(r.student_index, r.question_id) for r in existing
-                        if r.error and r.question_id in eligible and 0 <= r.student_index < count}
-        if not failed_items:
-            raise HTTPException(400, "没有可补批的异常项")
-        ids = list({qid for _, qid in failed_items})
     try:
         for question in p.questions:
             if question.regions and (not ids or question.id in ids):
@@ -2770,13 +2952,6 @@ async def start_grade(pid: str, payload: dict = Body(default={})):
     # 元数据可能因为换卷、手工改 pages_per_student 等与实际不符。
     #
     # 现在两边都用实际页数。读 PDF 页数很快（毫秒级），不影响启动响应。
-    try:
-        _actual_pages = pdfops.page_count(p.paper_file) if p.paper_file else 0
-    except Exception:
-        _actual_pages = 0
-    if _actual_pages <= 0:
-        _actual_pages = p.page_count
-    _p_count = max(1, (_actual_pages + p.pages_per_student - 1) // max(1, p.pages_per_student))
     if failed_items is not None:
         _q_count = len({qid for _, qid in failed_items})
         _total = len(failed_items)
@@ -2784,6 +2959,9 @@ async def start_grade(pid: str, payload: dict = Body(default={})):
         _picked_qs = [q for q in p.questions if q.regions and (not ids or q.id in ids)]
         _q_count = len(_picked_qs)
         _total = _p_count * _q_count
+    # 清除上轮的标记后才发布 running，不能吞掉本轮刚收到的中止请求。
+    grading.CANCEL.discard(pid)
+    grading.PAUSED.discard(pid)
     grading.JOB[pid] = grading.JobState(
         running=True, total=_total, started=time.time(),
         message=("逐份定位并批阅" if p.auto_layout else "开始批阅")
@@ -2819,6 +2997,7 @@ async def _run(pid: str, ids: list[str] | None, failed_items: set[tuple[int, str
             pass
         j = grading.get_job(pid)
         j.running = False
+        j.finished = time.time()
         j.message = f"批阅失败：{e}"
         grading.JOB[pid] = j
 
@@ -2835,8 +3014,10 @@ async def cancel_job(pid: str):
 
 @app.get("/api/projects/{pid}/results")
 async def results(pid: str):
-    _project(pid)
-    return [r.model_dump() for r in store.load_results(pid)]
+    def work():
+        _project(pid)
+        return [r.model_dump() for r in store.load_results(pid)]
+    return await asyncio.to_thread(work)
 
 
 @app.put("/api/projects/{pid}/identity/{student_index}")
@@ -2846,11 +3027,16 @@ async def confirm_identity(pid: str, student_index: int, payload: dict = Body(..
     # 它实测：配对进行中确认身份会成功落盘，但配对失败回滚时
     # 用旧快照把这次确认覆盖掉（004444 → 003333）。
     # 用 _commit_guard：与配对/改名/换卷共用同一把跨入口锁
-    async with _commit_guard(pid):
-        return await _confirm_identity_locked(pid, student_index, payload)
+    async with _commit_guard(pid) as guard:
+        def work():
+            # A grading batch may be upserting results concurrently; hold
+            # the results lock across the identity/result consistency commit.
+            with store.results_mutex(pid):
+                return _confirm_identity_locked(pid, student_index, payload)
+        return await guard.run(work)
 
 
-async def _confirm_identity_locked(pid: str, student_index: int, payload: dict = Body(...)):
+def _confirm_identity_locked(pid: str, student_index: int, payload: dict):
     """人工确认/补填某一份卷子的考生姓名与考号。
 
     背景：姓名识别是模型读图，实测同一页多次识别会给出不同结果
@@ -3023,32 +3209,49 @@ async def _confirm_identity_locked(pid: str, student_index: int, payload: dict =
 
 @app.put("/api/projects/{pid}/results/{rid}")
 async def update_result(pid: str, rid: str, payload: dict = Body(...)):
-    if "sub_scores" in payload and grading.get_job(pid).running:
-        raise HTTPException(409, "请等批阅结束后再保存小题分。")
+    async with _commit_guard(pid) as guard:
+        return await guard.run(_update_result, pid, rid, payload)
+
+
+def _update_result(pid: str, rid: str, payload: dict):
+    if grading.get_job(pid).running:
+        raise HTTPException(409, "请等批阅结束后再修改成绩。")
+    if not any(key in payload for key in ("score", "sub_scores", "comment")):
+        raise HTTPException(422, "请提交分数、小题分或评语。")
+    # The whole read-modify-write must exclude a batch upsert from another
+    # worker thread, otherwise this save could overwrite newly graded rows.
+    with store.results_mutex(pid):
+        return _update_result_locked(pid, rid, payload)
+
+
+def _update_result_locked(pid: str, rid: str, payload: dict):
     items = store.load_results(pid)
-    for i, r in enumerate(items):
+    for r in items:
         if r.id == rid:
+            q = next((q for q in _project(pid).questions if q.id == r.question_id), None)
             if "sub_scores" in payload:
-                q = next((q for q in _project(pid).questions if q.id == r.question_id), None)
                 if not q or q.sub_count <= 1 or r.error:
                     raise HTTPException(400, "此记录没有可补录的小题分。")
+                if "score" in payload:
+                    raise HTTPException(422, "请先保存总分，再补录小题分。")
                 recorded = payload.get("recorded_total")
-                if type(recorded) not in (int, float) or not local_scores.same_score(recorded, r.score):
+                if type(recorded) not in (int, float) or recorded != r.score:
                     raise HTTPException(409, "总分已更新，请刷新统计后再补录。")
                 scores = payload["sub_scores"]
                 if (not isinstance(scores, list) or len(scores) != q.sub_count
                         or any(type(s) not in (int, float) or not 0 <= s <= r.score for s in scores)):
                     raise HTTPException(422, "请填写所有小题的有效得分。")
-                dimensions = [{"number": i, "name": f"第{i}小题", "score": score, "max": None,
+                # 只继承已对账的一项一行明细，避免把分项评分点的上限当成整小题满分。
+                rows, _ = local_scores.reconcile_rows(q, r.score, r.dimensions)
+                caps = {row["number"]: row["max"] for row in rows} if len(r.dimensions) == q.sub_count else {}
+                dimensions = [{"number": i, "name": f"第{i}小题", "score": score, "max": caps.get(i),
                                "reason": "教师确认的小题得分"} for i, score in enumerate(scores, 1)]
                 parts, note = local_scores.reconcile(q, r.score, dimensions)
                 if not parts:
                     raise HTTPException(422, note)
                 r.dimensions = dimensions
-                store.save_results(pid, items)
-                return r.model_dump()
-            if "score" in payload:
-                q = next((q for q in _project(pid).questions if q.id == r.question_id), None)
+                r.needs_review = False
+            elif "score" in payload:
                 if type(payload["score"]) not in (int, float):
                     raise HTTPException(422, "分数必须是数值。")
                 try:
@@ -3059,13 +3262,15 @@ async def update_result(pid: str, rid: str, payload: dict = Body(...)):
                     raise HTTPException(422, "分数必须是有限数值。")
                 if q:
                     v = max(0.0, min(v, q.full_score))
-                r.score = round(v, 2)
+                # 复核评语也会回传原分；仅总分真正变化时作废旧明细。
+                if v != r.score or r.error:
+                    r.score = v
+                    r.dimensions = []
                 r.error = ""
+                r.needs_review = bool(q and q.sub_count > 1 and not local_scores.reconcile(q, r.score, r.dimensions)[0])
             if "comment" in payload:
                 r.comment = str(payload["comment"])
             r.manual = True
-            r.needs_review = False
-            items[i] = r
             store.save_results(pid, items)
             return r.model_dump()
     raise HTTPException(404, "记录不存在")
@@ -3073,12 +3278,83 @@ async def update_result(pid: str, rid: str, payload: dict = Body(...)):
 
 @app.get("/api/projects/{pid}/summary")
 async def summary(pid: str):
-    p = _project(pid)
-    return report.compute(p)
+    return await asyncio.to_thread(_summary_compute, pid)
+
+
+def _summary_compute(pid: str):
+    return report.compute(_project(pid))
+
+
+class _ExportFileResponse(FileResponse):
+    """A private export snapshot owned by this response until it is sent."""
+
+    def __init__(self, folder: Path, path: Path, **kwargs):
+        self._export_folder = folder
+        super().__init__(str(path), **kwargs)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            _remove_export_dir(self._export_folder)
+
+
+def _new_export_dir(pid: str, prefix: str) -> tuple[Path, Path]:
+    """Create a private scratch folder outside the project's saved files."""
+    folder = Path(mkdtemp(prefix="grader-export-" + prefix + "-"))
+    return folder, folder / ("成绩统计.xlsx" if prefix == "xlsx" else "批改留痕.pdf")
+
+
+def _remove_export_dir(folder: Path) -> None:
+    for attempt in range(5):
+        try:
+            shutil.rmtree(folder)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt == 4:
+                return
+            time.sleep(.02 * (attempt + 1))
+
+
+async def _run_export(worker, *args):
+    """Wait out an export worker even when the HTTP request is cancelled.
+
+    Cancelling ``to_thread`` would otherwise leave the worker writing into a
+    folder the route is about to delete.  If the worker fails, re-raise its
+    exception so the route's finally clause still cleans the private folder.
+    """
+    task = asyncio.create_task(asyncio.to_thread(worker, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+        if not task.cancelled():
+            try:
+                task.exception()
+            except BaseException:
+                pass
+        raise
 
 
 @app.get("/api/projects/{pid}/export/pdf")
 async def export_pdf(pid: str):
+    folder, out = _new_export_dir(pid, "pdf")
+    try:
+        out, label = await _run_export(_export_pdf_file, pid, out)
+        return _ExportFileResponse(folder, out, media_type="application/pdf",
+                                   filename=f"{label}_批改留痕.pdf")
+    except BaseException:
+        _remove_export_dir(folder)
+        raise
+
+
+def _export_pdf_file(pid: str, out: Path):
     p = _project(pid)
     if p.blocked_reason:
         raise HTTPException(
@@ -3101,32 +3377,44 @@ async def export_pdf(pid: str):
                 "region": region.model_dump(), "score": r.score if i == 0 else None,
                 "full_score": q.full_score, "comment": r.comment,
             })
-    out = store.project_dir(pid) / "批改留痕.pdf"
     pdfops.export_annotated(p.paper_file, out, marks, p.pages_per_student)
-    return FileResponse(str(out), media_type="application/pdf",
-                        filename=f"{p.name}_批改留痕.pdf")
+    return out, p.name
 
 
 @app.get("/api/projects/{pid}/export/xlsx")
 async def export_xlsx(pid: str):
+    folder, out = _new_export_dir(pid, "xlsx")
+    try:
+        out, label = await _run_export(_export_xlsx_file, pid, out)
+        return _ExportFileResponse(folder, out,
+                                   media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                   filename=f"{label}_成绩统计.xlsx")
+    except BaseException:
+        _remove_export_dir(folder)
+        raise
+
+
+def _export_xlsx_file(pid: str, out: Path):
     p = _project(pid)
     if p.blocked_reason:
         raise HTTPException(
             409,
             f"项目数据需要先核对：{p.blocked_reason}。请重新导入答题卡或重新配对后再导出。")
-    out = store.project_dir(pid) / "成绩统计.xlsx"
+    # Each response owns a private snapshot, so concurrent requests never
+    # overwrite a workbook still being streamed or mix labels and contents.
     report.export_xlsx(p, out)
-    return FileResponse(str(out),
-                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        filename=f"{p.name}_成绩统计.xlsx")
+    return out, p.name
 
 
 @app.post("/api/projects/{pid}/rubric/draft")
 async def rubric_draft(pid: str, payload: dict = Body(...)):
-    p = _project(pid)
-    q = next((x for x in p.questions if x.id == payload.get("question_id")), None)
-    if not q:
-        raise HTTPException(404, "题目不存在")
+    def find():
+        p = _project(pid)
+        q = next((x for x in p.questions if x.id == payload.get("question_id")), None)
+        if not q:
+            raise HTTPException(404, "题目不存在")
+        return p, q
+    p, q = await asyncio.to_thread(find)
     try:
         text = await grading.draft_rubric(p, q, payload.get("materials", ""))
     except Exception as e:
@@ -3136,13 +3424,16 @@ async def rubric_draft(pid: str, payload: dict = Body(...)):
 
 @app.post("/api/projects/{pid}/rubric/optimize")
 async def rubric_optimize(pid: str, payload: dict = Body(...)):
-    p = _project(pid)
-    q = next((x for x in p.questions if x.id == payload.get("question_id")), None)
-    if not q:
-        raise HTTPException(404, "题目不存在")
-    text = (payload.get("text") or q.rubric or "").strip()
-    if not text:
-        raise HTTPException(400, "评分规则为空")
+    def find():
+        p = _project(pid)
+        q = next((x for x in p.questions if x.id == payload.get("question_id")), None)
+        if not q:
+            raise HTTPException(404, "题目不存在")
+        text = (payload.get("text") or q.rubric or "").strip()
+        if not text:
+            raise HTTPException(400, "评分规则为空")
+        return p, q, text
+    p, q, text = await asyncio.to_thread(find)
     try:
         out = await grading.optimize_rubric(p, q, text)
     except Exception as e:
@@ -3153,18 +3444,3 @@ async def rubric_optimize(pid: str, payload: dict = Body(...)):
 app.include_router(rpa_router)
 app.include_router(desktop_router)
 app.include_router(rubric_chat_router)
-
-
-def main_page() -> HTMLResponse:
-    html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
-    html = re.sub(r"<title\b[^>]*>.*?</title\s*>", "", html, flags=re.IGNORECASE | re.DOTALL)
-    title = f"<title>{escape(APP_WINDOW_TITLE)}</title>"
-    return HTMLResponse(html.replace("<head>", f"<head>\n{title}", 1), headers={"Cache-Control": "no-cache"})
-
-
-for path in ("/", "/index.html", f"/ui/{APP_VERSION}/", f"/ui/{APP_VERSION}/index.html"):
-    app.add_api_route(path, main_page, methods=["GET", "HEAD"], include_in_schema=False)
-
-web_files = StaticFiles(directory=str(WEB_DIR), html=True)
-app.mount(f"/ui/{APP_VERSION}", web_files, name="versioned_web")
-app.mount("/", web_files, name="web")

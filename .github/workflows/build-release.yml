@@ -13,7 +13,6 @@ jobs:
   build:
     name: 构建 Windows 单文件
     runs-on: windows-latest
-
     steps:
       - name: 检出源码
         uses: actions/checkout@v5
@@ -40,24 +39,21 @@ jobs:
           echo "构建版本: $VERSION"
 
       - name: 编译 C# 辅助程序与打包 exe
-        run: python build_exe.py
+        run: python build_native.py
 
       - name: 校验产物并生成校验值
         shell: bash
         run: |
           VERSION="${{ steps.ver.outputs.version }}"
           if [ ! -f "dist/阅卷工坊.exe" ]; then
-            echo "构建失败：未找到 dist/阅卷工坊.exe"
-            exit 1
+            echo "构建失败：未找到 dist/阅卷工坊.exe"; exit 1
           fi
           mkdir -p release
           cp "dist/阅卷工坊.exe" "release/GradingWorkshop-${VERSION}.exe"
           cd release
           sha256sum "GradingWorkshop-${VERSION}.exe" > SHA256SUMS.txt
-          echo "--- 产物 ---"
-          ls -lh
-          echo "--- 校验值 ---"
-          cat SHA256SUMS.txt
+          echo "--- 产物 ---"; ls -lh
+          echo "--- 校验值 ---"; cat SHA256SUMS.txt
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v5

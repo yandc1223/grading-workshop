@@ -38,6 +38,7 @@ class Context(BaseModel):
     extra: str = Field(default="", max_length=10000)
     option_count: int = Field(default=4, ge=2, le=8)
     answer_key: str = Field(default="", max_length=2000)
+    start_index: int = Field(default=1, ge=1)
 
 
 class Turn(BaseModel):
@@ -277,7 +278,7 @@ async def _recognize_materials(request: Request, payload: MaterialImages, contex
                 raise ValueError("未读到完整的标准答案，请检查答案图片")
             if len(text) > 2000:
                 raise ValueError("答案太长，请只截取当前题的答案")
-            key = ", ".join(bubble.parse_key(text, context.sub_count, context.option_count))
+            key = ", ".join(bubble.parse_key(text, context.sub_count, context.option_count, start_index=context.start_index))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {"answer_key": key}, {}, False
@@ -319,6 +320,7 @@ def _local_question(request: Request, target: LocalQuestionTarget):
 def _local_context(project, question) -> Context:
     return Context(mode="本地阅卷", title=question.title, grade=project.grade, subject=project.subject,
                    question_type=question.question_type or project.question_type,
+                   start_index=question.index,
                    sub_count=question.sub_count, full_score=question.full_score, step=question.step,
                    prompt=question.prompt, reference=question.reference, rubric=question.rubric,
                    extra=question.extra, option_count=question.bubble.get("option_count", 4),
@@ -334,7 +336,12 @@ def _current_local_question(request, target, project, question):
     return latest, current
 
 
-def _save_local_question(project, question, settings=None):
+def _save_local_question(project, question, settings=None, *, expected=None):
+    """Persist only if no edit landed while the model was answering."""
+    latest = store.load_project(project.id)
+    current = next((q for q in latest.questions if q.id == question.id), None)
+    if expected is not None and current != expected:
+        raise HTTPException(409, "题目在识别期间已修改，本次未覆盖；请重新识别。")
     store.save_project(project)
     return {"question": question, "grade": project.grade, "subject": project.subject, "settings": settings or {}}
 
@@ -372,7 +379,7 @@ async def local_rubric_images(request: Request, payload: LocalImageRequest):
         current.bubble["answer_key"] = materials.pop("answer_key")
     for key, value in materials.items():
         setattr(current, key, value)
-    return _save_local_question(latest, current, settings)
+    return _save_local_question(latest, current, settings, expected=question)
 
 
 @router.post("/images/local/draft")
@@ -390,7 +397,7 @@ async def local_material_draft(request: Request, target: LocalQuestionTarget):
         current.bubble["answer_key"] = result["draft"]
     else:
         current.rubric = result["draft"]
-    return _save_local_question(latest, current)
+    return _save_local_question(latest, current, expected=question)
 
 
 @router.post("/images")
@@ -440,7 +447,7 @@ async def rubric_images(request: Request, payload: ImageRequest):
             raise HTTPException(422, "未读到题干，请重新框选")
     elif c.question_type == bubble.QUESTION_TYPE:
         try:
-            key = ", ".join(bubble.parse_key(field("answer_key",2000), c.sub_count, c.option_count))
+            key = ", ".join(bubble.parse_key(field("answer_key",2000), c.sub_count, c.option_count, start_index=c.start_index))
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         changes = {"reference":field("reference",20000) or key, "answer_key":key}
@@ -570,7 +577,7 @@ async def _rubric_chat(payload: ChatRequest):
             value = ", ".join(draft) if isinstance(draft, list) and all(isinstance(v, str) for v in draft) else draft
             if not isinstance(value, str):
                 raise ValueError("答案格式无效")
-            draft = ", ".join(bubble.parse_key(value, payload.context.sub_count, payload.context.option_count))
+            draft = ", ".join(bubble.parse_key(value, payload.context.sub_count, payload.context.option_count, start_index=payload.context.start_index))
         except ValueError as exc:
             return {"reply": f"草稿暂不能填入：{exc}。请核对题目信息，再让助手整理答案。", "draft": None}
     if isinstance(draft, (dict, list)):
@@ -582,4 +589,3 @@ async def _rubric_chat(payload: ChatRequest):
             raise HTTPException(502, "模型没有返回可读内容，请重试")
         reply = "草稿已整理，请核对答案、得分点和分值。"
     return {"reply": reply.strip()[:10000], "draft": draft.strip() if draft else None}
-

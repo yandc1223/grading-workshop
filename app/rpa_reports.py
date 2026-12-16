@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS scores (
     blank INTEGER NOT NULL,
     reviewed INTEGER NOT NULL,
     confirmed INTEGER NOT NULL DEFAULT 0,
+    manual_end INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (run_id, number)
 );
 CREATE TABLE IF NOT EXISTS sub_scores (
@@ -62,6 +63,16 @@ def connect():
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
         db.executescript(SCHEMA)
+        # 旧库没有这一列。区分自动检测到换卷和操作者明确确认收尾。
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(scores)")}
+        if "manual_end" not in columns:
+            try:
+                db.execute("ALTER TABLE scores ADD COLUMN manual_end INTEGER NOT NULL DEFAULT 0")
+            except sqlite3.OperationalError:
+                # 另一个读取连接可能同时补列；确认已存在后才忽略该错误。
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(scores)")}
+                if "manual_end" not in columns:
+                    raise
         with db:
             yield db
 
@@ -101,9 +112,10 @@ def discard_unsubmitted(run_id: int, number: int) -> None:
         db.execute("DELETE FROM scores WHERE run_id = ? AND number = ? AND NOT confirmed", (run_id, number))
 
 
-def confirm_submission(run_id: int, number: int) -> None:
+def confirm_submission(run_id: int, number: int, *, manual: bool = False) -> None:
     with connect() as db:
-        db.execute("UPDATE scores SET confirmed = 1 WHERE run_id = ? AND number = ?", (run_id, number))
+        db.execute("UPDATE scores SET confirmed = 1, manual_end = ? WHERE run_id = ? AND number = ?",
+                   (int(manual), run_id, number))
 
 
 def finish(run_id: int, state: str) -> None:
@@ -161,6 +173,7 @@ def detail(run_id: int, page: int) -> dict | None:
             """SELECT COUNT(*) AS total,
                       COUNT(CASE WHEN NOT confirmed THEN 1 END) AS unconfirmed,
                       COUNT(CASE WHEN confirmed AND number > 0 THEN 1 END) AS confirmed,
+                      COUNT(CASE WHEN confirmed AND manual_end AND number > 0 THEN 1 END) AS manual_end,
                       AVG(CASE WHEN confirmed AND number > 0 THEN score END) AS average,
                       MAX(CASE WHEN confirmed AND number > 0 THEN score END) AS highest,
                       MIN(CASE WHEN confirmed AND number > 0 THEN score END) AS lowest

@@ -29,6 +29,7 @@ import re
 import zipfile
 from dataclasses import dataclass, field
 from xml.etree import ElementTree as ET
+from unicodedata import normalize
 
 W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
@@ -94,8 +95,8 @@ def _pair_rows(rows: list[list[str]]) -> tuple[dict[int, str], str]:
         if len(nums_row) != len(ans_row) or not nums_row:
             idx += 1
             continue
-        nums = [c.strip() for c in nums_row]
-        anss = [c.strip().upper() for c in ans_row]
+        nums = [normalize("NFKC", c).strip() for c in nums_row]
+        anss = [normalize("NFKC", c).strip().upper() for c in ans_row]
         if not all(_NUMBER_RE.match(c) for c in nums):
             idx += 1
             continue
@@ -105,8 +106,11 @@ def _pair_rows(rows: list[list[str]]) -> tuple[dict[int, str], str]:
         # 配对
         for n_txt, a_txt in zip(nums, anss):
             n = int(n_txt)
-            if n in found and found[n] != a_txt:
-                conflicts.append(f"第 {n} 题出现冲突答案：{found[n]} 与 {a_txt}")
+            if n in found:
+                if found[n] != a_txt:
+                    conflicts.append(f"第 {n} 题出现冲突答案：{found[n]} 与 {a_txt}")
+                else:
+                    conflicts.append(f"第 {n} 题答案出现重复声明")
                 continue
             found[n] = a_txt
         idx += 2        # 已消费两行，继续找下一组
@@ -135,7 +139,10 @@ def extract(zip_bytes: bytes, *, start_index: int, sub_count: int,
         out.reason = "文档里没有表格"
         return out
 
-    allowed = "ABCDEFGH"[:max(1, min(int(option_count or 4), 8))]
+    if type(option_count) is not int or not 2 <= option_count <= 8:
+        out.reason = "选项数应为 2 至 8 的整数"
+        return out
+    allowed = "ABCDEFGH"[:option_count]
     merged: dict[int, str] = {}
     reasons: list[str] = []
     for ti, rows in enumerate(tables, 1):
@@ -143,11 +150,17 @@ def extract(zip_bytes: bytes, *, start_index: int, sub_count: int,
         if why:
             reasons.append(f"表格{ti}：{why}")
         for n, a in got.items():
-            if n in merged and merged[n] != a:
-                reasons.append(f"表格{ti}：第 {n} 题与其他表冲突（{merged[n]} vs {a}）")
+            if n in merged:
+                if merged[n] != a:
+                    reasons.append(f"表格{ti}：第 {n} 题与其他表冲突（{merged[n]} vs {a}）")
+                else:
+                    reasons.append(f"表格{ti}：第 {n} 题答案重复出现")
                 continue
             merged[n] = a
 
+    if reasons:
+        out.reason = "；".join(reasons)
+        return out
     if not merged:
         out.reason = ("没能在表格里识别出「一行题号 + 一行答案」的结构。"
                       + ("（" + "；".join(reasons) + "）" if reasons else ""))

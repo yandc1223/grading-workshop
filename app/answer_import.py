@@ -241,7 +241,7 @@ def _rule_changes(project: ProjectMeta, question: Question, text: str) -> dict:
     if not _bubble_type(project, question):
         return {"rubric": text}
     options = bubble.BubbleOptions.model_validate(question.bubble)
-    key = bubble.parse_key(text, question.sub_count, options.option_count)
+    key = bubble.parse_key(text, question.sub_count, options.option_count, start_index=question.index)
     changes = {"bubble": {**question.bubble, "answer_key": ", ".join(key)}}
     bubble.configured(project, question.model_copy(update=changes))
     return changes

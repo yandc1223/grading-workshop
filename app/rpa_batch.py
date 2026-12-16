@@ -350,6 +350,16 @@ class ConfidenceReview(BaseModel):
     unreadable: bool = False
 
 
+class EndPrompt(BaseModel):
+    token: str
+    seconds: float = NEXT_TIMEOUT
+
+
+class FinishDecision(BaseModel):
+    token: str
+    end: bool
+
+
 class Job(BaseModel):
     running: bool = False
     limit: int | None = None
@@ -368,6 +378,10 @@ class Job(BaseModel):
     operator_wait: bool = False
     duplicate_wait: bool = False
     report_id: int | None = None
+    # 最后一次提交已落盘但还没有检测到下一次换卷。超时后的收尾确认只在这个阶段出现。
+    end_prompt: EndPrompt | None = None
+    manual_end: bool = False
+    finishing: bool = False
     # == 2026-12-11 新增（验收者 vf-275 实测指出：空白提示会被瞬间覆盖）==
     #
     # NEAR_BLANK_MESSAGE 是在 _next_sheet 里写的（rpa_batch.py 换卷判定处），
@@ -389,6 +403,7 @@ _busy = False
 _task: asyncio.Task | None = None
 _stop = asyncio.Event()
 _review_score: asyncio.Future[float] | None = None
+_finish_choice: asyncio.Future[bool] | None = None
 
 
 def _local(request: Request) -> None:
@@ -1014,6 +1029,22 @@ async def stop(request: Request):
     return _job
 
 
+@router.post("/finish")
+async def finish(request: Request, decision: FinishDecision):
+    """回答最后一次提交后的收尾提示。真正的核对和落盘仍在阅卷任务里完成。"""
+    _local(request)
+    job = _job
+    prompt, choice = job.end_prompt, _finish_choice
+    if (not job.running or _stop.is_set() or prompt is None or prompt.token != decision.token
+            or choice is None or choice.done()):
+        raise HTTPException(409, "这次收尾确认已失效，请查看当前阅卷状态")
+    choice.set_result(decision.end)
+    job.end_prompt = None
+    job.finishing = bool(decision.end and job.pending)
+    job.message = "正在核对答卷并结束本次批阅…" if decision.end else "继续等待新答卷…"
+    return job
+
+
 async def stop_for_shutdown() -> None:
     if _task is not None and not _task.done():
         _stop.set()
@@ -1212,79 +1243,166 @@ async def _grade_with_retries(trial: Trial, job: Job, current: Sheet, number: in
 
 async def _next_sheet(trial: Trial, job: Job, current: Sheet, seen: SubmittedSheets, *,
                       minimum_wait: float = 0,
-                      on_candidate: Callable[[Sheet | None], Awaitable[None]] | None = None) -> Sheet:
-    earliest = time.monotonic() + max(0, minimum_wait)
-    deadline = earliest + NEXT_TIMEOUT
+                      on_candidate: Callable[[Sheet | None], Awaitable[None]] | None = None,
+                      offer_finish: bool = True) -> Sheet | None:
+    """返回确认的新答卷；操作者确认没有下一份时返回 None。"""
+    global _finish_choice
+    entered = time.monotonic()
+    earliest = entered + max(0, minimum_wait)
+    # 从提交后开始等待算起，最多等 10 秒；若平台本身配置了更长的等待秒数，则按配置。
+    deadline = max(earliest, entered + NEXT_TIMEOUT)
     previous = None
     stable_since = 0.0
     duplicate_since = None
     prefetched = False
-    # After detecting a replay, wait until a different sheet settles or the operator stops.
-    while job.duplicate_wait or time.monotonic() < deadline:
-        await asyncio.sleep(.22)
-        next_sheet, waited = await _read_current(trial, job)
-        if waited:
-            deadline += waited
-            previous = None
-            duplicate_since = None
-        now = time.monotonic()
-        has_identity = not trial.layout.identity or next_sheet.identity is not None
-        # 判重有两个独立来源：
-        #   a) next_sheet in seen  -> 真的已经提交过这一份（__contains__ 内部
-        #      已经对空白卷返回 False，这里不用再管）
-        #   b) matches(current, identity_only=True) -> 与「上一份」画面相同
-        #      「连续两张全白 + 都没卷号」卡在这里，2.7.3 漏了这条路径。
-        already_submitted = has_identity and (next_sheet in seen)
-        looks_same_as_previous = has_identity and next_sheet.matches(
-            current, identity_only=True, allow_interface_changes=True,
-        )
-        # == 2026-12-11 新增（验收者 vf-274 实测 + 用户选择「继续批阅但提示」）==
-        #
-        # 两张纸都几乎没有墨迹、且都拿不到卷号 -> 视觉上无法区分
-        # 「平台没换卷」和「真的换了另一张白卷」。
-        # 用户对这件事的选择是：「继续批阅，但提示『疑似未换卷』让自己判断」。
-        #
-        # 所以只豁免 b 这条路径，a 不动（真的有重复提交仍要拦）。
-        # 只在一张白一张有字时仍走原判重 —— 那种情况画面明显不同，是可靠信号。
-        if looks_same_as_previous and not already_submitted:
-            if (next_sheet.answer_ink[2] < MIN_INK_FOR_DUPLICATE
-                    and current.answer_ink[2] < MIN_INK_FOR_DUPLICATE):
-                looks_same_as_previous = False
-                job.note = NEAR_BLANK_MESSAGE
-        duplicate = already_submitted or looks_same_as_previous
-        if duplicate or not has_identity:
-            if prefetched and on_candidate:
-                await on_candidate(None)
-                prefetched = False
-            previous = None
-            if not duplicate:
+    choice: asyncio.Future[bool] | None = None
+    finish_since: float | None = None
+
+    def clear_prompt() -> None:
+        global _finish_choice
+        nonlocal choice
+        if choice is not None:
+            if not choice.done():
+                choice.cancel()
+            elif not choice.cancelled():
+                # 取出结果，避免已答复但尚未被任务消费的 Future 产生“未取回异常”告警。
+                choice.result()
+        if _finish_choice is choice:
+            _finish_choice = None
+        choice = None
+        job.end_prompt = None
+
+    def show_prompt() -> None:
+        nonlocal choice
+        global _finish_choice
+        choice = asyncio.get_running_loop().create_future()
+        _finish_choice = choice
+        waited = max(NEXT_TIMEOUT, minimum_wait)
+        job.end_prompt = EndPrompt(token=token_urlsafe(18), seconds=waited)
+        job.message = f"已等待超过 {waited:g} 秒，未检测到新答卷。请确认是否结束本次批阅。"
+
+    try:
+        # 重复答卷或暂时拿不到卷号时仍持续观察。原先这里无限等待，永远不会
+        # 触发超时；现在只询问操作者，绝不把“没看到下一份”当作已完成。
+        while True:
+            await asyncio.sleep(.22)
+            _check_stop()
+            next_sheet, waited = await _read_current(trial, job)
+            if waited:
+                deadline += waited
+                previous = None
                 duplicate_since = None
-                continue
-            if duplicate_since is None:
-                duplicate_since = now
-            elif now - duplicate_since >= .66 and now >= earliest:
-                job.duplicate_wait = True
-                job.message = DUPLICATE_WAIT_MESSAGE
-            continue
-        duplicate_since = None
-        if previous is None or not next_sheet.matches(previous, allow_interface_changes=True):
-            if prefetched and on_candidate:
-                await on_candidate(None)
-                prefetched = False
-            previous = next_sheet
-            stable_since = now
-            continue
-        # Start one read-only model request while the remaining settle time runs.
-        if not prefetched and on_candidate and not job.duplicate_wait:
-            await on_candidate(next_sheet)
-            prefetched = True
-        if now - stable_since >= .66 and now >= earliest:
-            job.duplicate_wait = False
-            return next_sheet
-    message = "超时未确认换卷，可能已到末卷或平台要求额外操作"
-    if not trial.layout.identity:
-        message += "。相同作答可标记卷号来区分"
-    raise rpa.StopGrading(message)
+            now = time.monotonic()
+            has_identity = not trial.layout.identity or next_sheet.identity is not None
+            # 判重有两个独立来源：
+            #   a) next_sheet in seen  -> 真的已经提交过这一份（__contains__ 内部
+            #      已经对空白卷返回 False，这里不用再管）
+            #   b) matches(current, identity_only=True) -> 与「上一份」画面相同
+            #      「连续两张全白 + 都没卷号」卡在这里，2.7.3 漏了这条路径。
+            already_submitted = has_identity and (next_sheet in seen)
+            looks_same_as_previous = has_identity and next_sheet.matches(
+                current, identity_only=True, allow_interface_changes=True,
+            )
+            # 两张纸都几乎没有墨迹、且都拿不到卷号 -> 视觉上无法区分是否换卷。
+            # 沿用用户选择：继续批阅但留下提示；这里仍不把空白卷当作重复提交。
+            if looks_same_as_previous and not already_submitted:
+                if (next_sheet.answer_ink[2] < MIN_INK_FOR_DUPLICATE
+                        and current.answer_ink[2] < MIN_INK_FOR_DUPLICATE):
+                    looks_same_as_previous = False
+                    job.note = NEAR_BLANK_MESSAGE
+            duplicate = already_submitted or looks_same_as_previous
+            waiting_without_new = duplicate or not has_identity
+
+            if waiting_without_new:
+                if prefetched and on_candidate:
+                    await on_candidate(None)
+                    prefetched = False
+                previous = None
+                if not duplicate:
+                    duplicate_since = None
+                elif duplicate_since is None:
+                    duplicate_since = now
+                elif now - duplicate_since >= .66 and now >= earliest:
+                    job.duplicate_wait = True
+                    if choice is None and finish_since is None:
+                        job.message = DUPLICATE_WAIT_MESSAGE
+            else:
+                duplicate_since = None
+                if previous is None or not next_sheet.matches(previous, allow_interface_changes=True):
+                    if prefetched and on_candidate:
+                        await on_candidate(None)
+                        prefetched = False
+                    previous = next_sheet
+                    stable_since = now
+                    if choice is not None:
+                        # 弹窗期间看到了新的作答：自动撤回询问，恢复阅卷。
+                        clear_prompt()
+                        job.finishing = False
+                        deadline = now + NEXT_TIMEOUT
+                        job.message = "检测到画面变化，正在确认新答卷"
+                    if finish_since is not None:
+                        # 点击结束后的短暂核对里看到了新答卷，不能把它漏掉。
+                        finish_since = None
+                        job.finishing = False
+                        deadline = now + NEXT_TIMEOUT
+                        job.message = "检测到新答卷，继续阅卷"
+                else:
+                    # Start one read-only model request while the remaining settle time runs.
+                    if not prefetched and on_candidate and not job.duplicate_wait:
+                        await on_candidate(next_sheet)
+                        prefetched = True
+                    if now - stable_since >= .66 and now >= earliest:
+                        job.duplicate_wait = False
+                        job.finishing = False
+                        return next_sheet
+
+            # 结束前再核验当前画面，避免刚好正在换卷或加载时误收尾。
+            if finish_since is not None:
+                if not waiting_without_new:
+                    finish_since = None
+                    job.finishing = False
+                    deadline = now + NEXT_TIMEOUT
+                elif now - finish_since >= .66:
+                    return None
+
+            if choice is not None and choice.done():
+                answered = choice
+                try:
+                    decision = answered.result()
+                except asyncio.CancelledError:
+                    clear_prompt()
+                    continue
+                choice = None
+                if _finish_choice is answered:
+                    _finish_choice = None
+                job.end_prompt = None
+                if decision:
+                    if waiting_without_new:
+                        finish_since = now
+                        job.finishing = True
+                        job.message = "正在核对答卷并结束本次批阅…"
+                    else:
+                        finish_since = None
+                        job.finishing = False
+                        deadline = now + NEXT_TIMEOUT
+                        job.message = "检测到新答卷，正在确认画面"
+                else:
+                    job.finishing = False
+                    deadline = now + NEXT_TIMEOUT
+                    job.message = DUPLICATE_WAIT_MESSAGE if job.duplicate_wait else "正在等待新答卷…"
+
+            if not offer_finish and not job.duplicate_wait and now >= deadline:
+                message = "超时未确认换卷，可能已到末卷或平台要求额外操作"
+                if not trial.layout.identity:
+                    message += "。相同作答可标记卷号来区分"
+                raise rpa.StopGrading(message)
+            if (offer_finish and finish_since is None and choice is None
+                    and job.end_prompt is None and now >= deadline):
+                # Even a candidate that never settles counts as “not confirmed”
+                # after the deadline; answer “end” will re-check it before closing.
+                show_prompt()
+    finally:
+        clear_prompt()
 
 
 async def _run(trial: Trial, job: Job, batch: bool, wait_seconds: int, *,
@@ -1375,7 +1493,7 @@ async def _run(trial: Trial, job: Job, batch: bool, wait_seconds: int, *,
                 raise rpa.StopGrading("写分期间移动了阅卷工坊，请核对当前答卷和填分位置。") from exc
             raise
 
-    async def wait_for_next(sheet: Sheet, delay: float, label: str, *, prepare: bool = True) -> Sheet:
+    async def wait_for_next(sheet: Sheet, delay: float, label: str, *, prepare: bool = True) -> Sheet | None:
         job.message = f"正在确认{label}换卷"
         return await _next_sheet(trial, job, sheet, submitted, minimum_wait=delay,
                                  on_candidate=prepare_grade if prepare else None)
@@ -1421,7 +1539,8 @@ async def _run(trial: Trial, job: Job, batch: bool, wait_seconds: int, *,
                 submitted.add(submitted_sheet)
                 job.trial_state = "submitted"
                 remaining = submitted_at + wait_seconds - time.monotonic()
-                current = await wait_for_next(submitted_sheet, remaining, "上一份答卷")
+                current = await _next_sheet(trial, job, submitted_sheet, submitted, minimum_wait=remaining,
+                                            on_candidate=prepare_grade, offer_finish=False)
                 job.trial_state = "confirmed"
 
             job.pending = False
@@ -1565,12 +1684,25 @@ async def _run(trial: Trial, job: Job, batch: bool, wait_seconds: int, *,
                     return
                 more = job.limit is None or job.confirmed + 1 < job.limit
                 current = await wait_for_next(current, wait_seconds, "当前答卷", prepare=more)
+                if current is None:
+                    _check_stop()
+                    # 操作者明确回答“结束本次批阅”。本轮最后一份已成功提交，
+                    # 将它记为人工确认收尾并纳入统计，与中途停止的待核对分开。
+                    if job.report_id is not None:
+                        rpa_reports.confirm_submission(job.report_id, number, manual=True)
+                    job.confirmed += 1
+                    job.pending = False
+                    job.manual_end = True
+                    break
                 if job.report_id is not None:
                     rpa_reports.confirm_submission(job.report_id, number)
                 job.confirmed += 1
                 job.pending = False
             outcome = "completed"
-            job.message = f"已达到本轮上限，确认换卷 {job.confirmed} 份"
+            if job.manual_end:
+                job.message = f"已结束本次批阅，共纳入统计 {job.confirmed} 份。最后一份为人工确认收尾。"
+            else:
+                job.message = f"已达到本轮上限，确认换卷 {job.confirmed} 份"
     except asyncio.CancelledError:
         outcome = "interrupted"
         raise
@@ -1592,6 +1724,8 @@ async def _run(trial: Trial, job: Job, batch: bool, wait_seconds: int, *,
             job.retry_token = None
             job.pause_state = ""
             job.duplicate_wait = False
+            job.end_prompt = None
+            job.finishing = False
             job.running = False
             # 空白卷提示只在本轮有效，结束后清掉，避免挂在「已停止」上面误导
             job.note = ""

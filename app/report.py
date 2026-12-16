@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import statistics
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -49,10 +50,12 @@ def compute(p: ProjectMeta, items: list[ResultItem] | None = None) -> dict:
             s["errors"] += 1
             continue
         s["by_q"][r.question_id] = r.score
-        s["total"] += r.score
         q = qmap.get(r.question_id)
         if q:
-            parts, note = local_scores.reconcile(q, r.score, r.dimensions)
+            # Reconcile once: rows contain the same canonical parts as
+            # reconcile(), and are also what the summary/XLSX need.
+            rows, note = local_scores.reconcile_rows(q, r.score, r.dimensions)
+            parts = {row["number"]: row["score"] for row in rows} if rows else {}
             if parts:
                 s["by_subquestion"][q.id] = parts
                 # == 2026-12-11（验收者 vf-2522）：同时存对账明细，供 XLSX 直接用 ==
@@ -63,7 +66,6 @@ def compute(p: ProjectMeta, items: list[ResultItem] | None = None) -> dict:
                 #
                 # 根因是「同一份数据两处各自解释」。现在由 reconcile_rows 统一产出，
                 # XLSX 只消费不再查号，兼容逻辑只存在于一处。
-                rows, _ = local_scores.reconcile_rows(q, r.score, r.dimensions)
                 if rows:
                     s["subquestion_rows"][q.id] = rows
                 # == 2026-12-10 新增：记录哪些小题分是系统补的 ==
@@ -82,6 +84,9 @@ def compute(p: ProjectMeta, items: list[ResultItem] | None = None) -> dict:
         if r.needs_review or (q and q.id in s["subquestion_notes"]):
             s["review"] += 1
 
+    # 按显示的逐题分十进制相加，避免浮点尾差影响名次、界面和导出。
+    for s in by_student.values():
+        s["total"] = float(sum(Decimal(str(v)) for v in s["by_q"].values()))
     students = sorted(by_student.values(), key=lambda x: (bool(x["errors"]), -x["total"]))
     duplicate_numbers = Counter(s["exam_number"] for s in students if s["exam_number"])
     for i, s in enumerate(students, 1):
@@ -92,9 +97,21 @@ def compute(p: ProjectMeta, items: list[ResultItem] | None = None) -> dict:
         if s["errors"]:
             s["total"] = None
 
+    # One pass over the rows for question statistics.  Avoid rescanning all
+    # results twice per question on large projects.
+    stats: dict[str, dict] = {}
+    for r in items:
+        acc = stats.get(r.question_id)
+        if acc is None:
+            acc = stats[r.question_id] = {"vals": [], "review": 0}
+        if not r.error:
+            acc["vals"].append(r.score)
+        if r.needs_review or r.question_id in by_student[r.student_index]["subquestion_notes"]:
+            acc["review"] += 1
     questions = []
     for q in qs:
-        vals = [r.score for r in items if r.question_id == q.id and not r.error]
+        acc = stats.get(q.id)
+        vals = acc["vals"] if acc else []
         if vals:
             questions.append({
                 "id": q.id, "index": q.index, "title": q.title or f"第{q.index}题",
@@ -103,12 +120,11 @@ def compute(p: ProjectMeta, items: list[ResultItem] | None = None) -> dict:
                 "max": max(vals), "min": min(vals),
                 "score_rate": round(statistics.fmean(vals) / q.full_score, 3) if q.full_score else 0,
                 "zero": sum(1 for v in vals if v <= 0),
-                "review": sum(1 for r in items if r.question_id == q.id and
-                              (r.needs_review or q.id in by_student[r.student_index]["subquestion_notes"])),
+                "review": acc["review"],
             })
 
     totals = [s["total"] for s in students if s["total"] is not None]
-    full_total = sum(q.full_score for q in qs) or 0
+    full_total = float(sum(Decimal(str(q.full_score)) for q in qs))
     klass = {
         "count": len(by_student),
         "avg": round(statistics.fmean(totals), 2) if totals else None,

@@ -10,10 +10,10 @@ import win32con as con
 import win32gui as gui
 from win32com.propsys import propsys, pscon
 
-from .config import APP_ROOT, APP_USER_MODEL_ID, APP_WINDOW_TITLE, FROZEN, WEB_DIR
+from .config import APP_ROOT, APP_USER_MODEL_ID, APP_WINDOW_TITLE, FROZEN
 from .window_pixels import window_dpi
 
-ICON_FILE = WEB_DIR / "favicon.ico"
+ICON_FILE = APP_ROOT / "favicon.ico"
 
 
 @lru_cache(maxsize=None)

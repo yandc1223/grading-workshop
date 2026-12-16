@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
@@ -62,9 +63,38 @@ def _write_json(target: Path, content: str) -> None:
         staged = Path(tmp.name)
     try:
         staged.write_text(content, encoding="utf-8")
-        staged.replace(target)
+        # A report request may briefly hold the old file open on Windows.
+        # Retry only the atomic replace; the original file stays intact.
+        for attempt in range(5):
+            try:
+                staged.replace(target)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(.02 * (attempt + 1))
     finally:
         staged.unlink(missing_ok=True)
+
+
+_RESULTS_MUTEX_GUARD = threading.Lock()
+_RESULTS_MUTEX: dict[str, threading.RLock] = {}
+
+
+def results_mutex(pid: str) -> threading.RLock:
+    """Serialize whole-file read-modify-write for one project's results.
+
+    API edits run in worker threads while a running batch merges its latest
+    rows via ``upsert_results``.  They must not save stale copies over each
+    other.  This is a plain re-entrant lock; async callers only hold it while
+    executing inside a worker thread.
+    """
+    with _RESULTS_MUTEX_GUARD:
+        lock = _RESULTS_MUTEX.get(pid)
+        if lock is None:
+            lock = threading.RLock()
+            _RESULTS_MUTEX[pid] = lock
+        return lock
 
 
 def save_project(meta: ProjectMeta) -> None:
@@ -99,8 +129,9 @@ def load_results(pid: str) -> list[ResultItem]:
 
 
 def save_results(pid: str, items: list[ResultItem]) -> None:
-    _write_json(_ensure(pid) / "results.json",
-                json.dumps([i.model_dump() for i in items], ensure_ascii=False, indent=1))
+    with results_mutex(pid):
+        _write_json(_ensure(pid) / "results.json",
+                    json.dumps([i.model_dump() for i in items], ensure_ascii=False, indent=1))
 
 
 def load_identities(pid: str) -> dict[int, dict]:
@@ -295,6 +326,11 @@ def upsert_results(pid: str, new_items: list[ResultItem]) -> None:
     # 其 student / exam_number / identity_confirmed / identity_review 不被覆盖。
     # 这样「批阅中确认」和「批阅后确认」都能保留。
     """
+    with results_mutex(pid):
+        _upsert_results_locked(pid, new_items)
+
+
+def _upsert_results_locked(pid: str, new_items: list[ResultItem]) -> None:
     cur = load_results(pid)
     idx = {(r.student_index, r.question_id): r for r in cur}
 

@@ -140,7 +140,7 @@ class ModelClient:
 
     async def ping(self) -> dict:
         if self.mock:
-            return {"ok": True, "mode": self.mode, "detail": "离线模拟模式，未连接真实模型"}
+            return {"ok": False, "mode": self.mode, "detail": "离线模拟模式，未连接真实模型"}
         try:
             async with httpx.AsyncClient(timeout=8) as c:
                 r = await c.get(f"{self.base_url}/models",
@@ -148,6 +148,9 @@ class ModelClient:
                 if r.status_code == 200:
                     names = [m.get("id") for m in (r.json().get("data") or [])]
                     names = [name for name in names if isinstance(name, str) and name]
+                    if not self.model or self.model not in names:
+                        return {"ok": False, "reachable": True, "mode": self.mode, "models": names,
+                                "detail": "服务可达，但可用列表中未找到当前模型，请核对模型名。"}
                     return {"ok": True, "mode": self.mode, "models": names,
                             "detail": f"已连接，可用模型：{', '.join(names[:6]) or '未列出'}"}
                 return {"ok": False, "mode": self.mode, "detail": f"HTTP {r.status_code}"}

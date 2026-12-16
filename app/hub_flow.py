@@ -125,6 +125,16 @@ class HubSession:
             out.append(name)
         return out
 
+    async def key_models(self, api_key: str) -> set[str]:
+        """Read the model list with the user's existing Key, not admin permissions."""
+        assert self._client is not None
+        r = await self._client.get('/v1/models', headers={'Authorization': f'Bearer {api_key}'})
+        if r.status_code in (401, 403):
+            raise HubFlowError('已有授权的密钥不可用，请重新扫码接入。')
+        if r.status_code != 200:
+            raise HubFlowError(f'读取已授权模型失败（HTTP {r.status_code}）')
+        return {row['id'] for row in r.json().get('data', []) if row.get('id')}
+
     async def first_pool_id(self) -> int:
         pools = await self._get(POOLS_PATH)
         if not pools:

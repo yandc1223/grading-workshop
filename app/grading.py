@@ -395,7 +395,7 @@ def _coerce(data: dict, q: Question) -> dict:
     #      100% 合规的明细不应该被 round 到 4 位（那也是一种改数）
     if raw_f is not None:
         _consistent = (bool(dims) and detail_total is not None
-                       and detail_total > 0 and abs(detail_total - raw_f) <= 0.0001)
+                       and detail_total > 0 and abs(detail_total - raw_f) <= 0.0001 + q.sub_count * 0.00005)
         audit = {
             "raw_score": raw_f,
             "raw_detail_total": detail_total,
@@ -1509,6 +1509,9 @@ def _finalize_dimensions(data: dict, q: Question, raw: dict) -> dict:
         return data
     dims = data.get("dimensions")
     total = float(data.get("score") or 0.0)
+    # Rounding each sub-score for display can leave up to 0.00005 per item.
+    # This is display precision, not permission to repair an inconsistent model reply.
+    tolerance = 1e-4 + q.sub_count * 0.00005
 
     def _check(items) -> str:
         """返回空串表示合规，否则返回不合规的原因。"""
@@ -1528,7 +1531,7 @@ def _finalize_dimensions(data: dict, q: Question, raw: dict) -> dict:
             if val > limit + 1e-6:
                 return f"小题分超过该小题满分（{val:g}/{limit:g}）"
             acc += val
-        if abs(acc - total) > 1e-4:
+        if abs(acc - total) > tolerance:
             return f"明细合计与总分不符（{acc:g}/{total:g}）"
         return ""
 
@@ -1664,7 +1667,7 @@ async def grade_local(client: ModelClient, png: bytes, p: ProjectMeta, q: Questi
                 if v > limit + 1e-6:
                     return False
                 acc += v
-            return abs(acc - float(score)) < 1e-4
+            return abs(acc - float(score)) <= 1e-4 + q.sub_count * 0.00005
 
         _ok1 = _dims_legal(data.get("dimensions"), data.get("score"))
         _ok2 = _dims_legal(data2.get("dimensions"), data2.get("score"))
@@ -1729,7 +1732,6 @@ async def grade_batch(
         raise ValueError("没有可批改的题目：请先为题目框选答案区域")
 
     groups = pdfops.split_pages(p.paper_file, store.project_dir(pid) / "pages", p.pages_per_student)
-    CANCEL.discard(pid)
     work = [(si, pages, q) for si, pages in enumerate(groups) for q in qs
             if failed_items is None or (si, q.id) in failed_items]
     total = len(work)
@@ -1750,6 +1752,8 @@ async def grade_batch(
         if not job.started:
             job.started = time.time()
     else:
+        CANCEL.discard(pid)
+        PAUSED.discard(pid)
         job = JobState(running=True, total=total, started=time.time(),
                        message=f"{action} {len(groups)} 份试卷 × {len(qs)} 道题")
     JOB[pid] = job
@@ -1800,19 +1804,6 @@ async def grade_batch(
         }
     except Exception:
         confirmed = {}
-    # 兼容：早期版本把确认信息存在 results.json 的 identity_confirmed 字段里
-    try:
-        for _r in store.load_results(pid):
-            if getattr(_r, "identity_confirmed", False) and _r.student:
-                confirmed.setdefault(_r.student_index, {
-                    "student": _r.student,
-                    "exam_number": _r.exam_number,
-                    "identity_review": False,
-                    "identity_confirmed": True,
-                })
-    except Exception:
-        pass
-
     # == 2026-12-10 修正（验收者 vf-252）：从旧成绩里继承考号 ==
     #
     # 它指出：candidate 初始字典里**没有 exam_number**，
@@ -1826,9 +1817,20 @@ async def grade_batch(
     #
     # 修法：批阅开始时先把旧成绩里每个学生的考号记下来，
     # 确认身份缺考号时从这里继承。
+    #
+    # Both legacy identity markers and prior exam numbers come from the same
+    # saved results; read the (possibly large) file once, not twice.
     prior_numbers: dict[int, str] = {}
     try:
         for _r in store.load_results(pid):
+            # 兼容：早期版本把确认信息存在 results.json 的 identity_confirmed 字段里
+            if getattr(_r, "identity_confirmed", False) and _r.student:
+                confirmed.setdefault(_r.student_index, {
+                    "student": _r.student,
+                    "exam_number": _r.exam_number,
+                    "identity_review": False,
+                    "identity_confirmed": True,
+                })
             if _r.exam_number and _r.student_index not in prior_numbers:
                 prior_numbers[_r.student_index] = _r.exam_number
     except Exception:
@@ -2054,9 +2056,13 @@ async def grade_batch(
             if not pending:
                 break
             # 等这批里最先完成的若干个，边完成边回收
+            # 即使所有请求都在等模型，也要能及时处理用户中止。
             done_set, _ = await asyncio.wait(
-                pending, return_when=asyncio.FIRST_COMPLETED)
+                pending, timeout=0.2, return_when=asyncio.FIRST_COMPLETED)
             for fut in done_set:
+                # 中止可发生在等待模型或上一条结果让出事件循环期间。
+                if pid in CANCEL:
+                    break
                 pending.remove(fut)
                 try:
                     item = fut.result()
@@ -2102,7 +2108,7 @@ async def grade_batch(
                     if on_progress:
                         on_progress(job)
                     if len(buffer) >= 5:
-                        store.upsert_results(pid, buffer)
+                        await asyncio.to_thread(store.upsert_results, pid, list(buffer))
                         buffer.clear()
                 # 暂停后不再派新任务（放在 lock 外，避免持锁 break）
                 if pid in PAUSED:
@@ -2118,10 +2124,12 @@ async def grade_batch(
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         if buffer:
-            store.upsert_results(pid, buffer)
+            await asyncio.to_thread(store.upsert_results, pid, list(buffer))
     job.finished = time.time()
     if pid in CANCEL:
         CANCEL.discard(pid)
+        PAUSED.discard(pid)
+        job.message = "已中止"
     elif pid in PAUSED:
         # == 2026-12-11：疑似错答其他题目导致的中断 ==
         #
