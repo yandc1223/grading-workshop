@@ -39,6 +39,9 @@ jobs:
           echo "构建版本: $VERSION"
 
       - name: 编译 C# 辅助程序与打包 exe
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: utf-8
         run: python build_native.py
 
       - name: 校验产物并生成校验值

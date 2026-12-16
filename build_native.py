@@ -56,7 +56,9 @@ def verify(exe: Path, resources: list[str]) -> None:
             missing.append(plugin)
     if forbidden or missing:
         raise RuntimeError(f'Unexpected files: {forbidden}; missing: {missing}')
-    print(f'Verified {exe} ({exe.stat().st_size / 2**20:.1f} MiB)')
+    # CI runners may use a non-UTF-8 console; the filename contains Chinese characters.
+    safe_name = exe.name.encode('ascii', 'backslashreplace').decode('ascii')
+    print(f'Verified {safe_name} ({exe.stat().st_size / 2**20:.1f} MiB)')
 
 
 def build(entry: Path = ROOT / 'main.py', qml: Path = ROOT / 'qml', output: Path = ROOT) -> None:
