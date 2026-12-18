@@ -13,13 +13,11 @@ os.environ.update(QT_QPA_PLATFORM='offscreen', QT_QUICK_BACKEND='software', GRAD
                   GRADER_DATA_DIR=sandbox.name, QT_QPA_FONTDIR=sandbox.name)
 import shutil
 for f in ('msyh.ttc', 'msyhbd.ttc', 'segoeui.ttf', 'seguisym.ttf'):
-    source = Path('C:/Windows/Fonts') / f
-    if source.exists():
-        shutil.copyfile(source, sandbox.name + '/' + f)
+    shutil.copyfile('C:/Windows/Fonts/' + f, sandbox.name + '/' + f)
 QSettings.setDefaultFormat(QSettings.IniFormat)
 QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, sandbox.name)
 exec_app = QApplication.exec
-out = Path(tempfile.gettempdir()) / 'grading-workshop-previews'
+out = Path(__file__).resolve().parent.parent / 'previews'
 out.mkdir(exist_ok=True)
 
 
@@ -160,7 +158,7 @@ def run():
         for source, expected in [('', (True, True)), ('document', (True, False)), ('ai', (False, True)), ('', (True, True))]:
             expr(f'project = Object.assign({{}}, project, {{answer_source:"{source}"}})', page)
             assert (upload.isEnabled(), generate.isEnabled()) == expected, source
-        for left, right in [('展开题干与答案','截图导入'), ('规则补充','AI 对话')]:
+        for left, right in [('展开题干与答案','截图导入'), ('规则补充','AI 对话修改评分规则')]:
             l, r = buttons[left], buttons[right]
             end = l.mapToItem(page, l.width(), l.height()/2)
             start = r.mapToItem(page, 0, r.height()/2)
@@ -194,7 +192,7 @@ def run():
             if tag == 'dark':
                 expr('ui.dark=true')
             if tag == 'marked':
-                expr('capture = {id:"mock", title:"模拟网阅平台", marks:{answer:[0,0,12,12], score:[44,55], identity:[0,0,12,12], submit:[22,44]}};'
+                expr('capture = {id:"mock", title:"模拟网阅平台", marks:{answer:[0,0,12,12], score:[44,55], submit:[22,44]}};'
                      ' options = Object.assign({}, options, {key:"", ai_takeover:true})', online())
             yield 950
             loader = lookup('pane' + str(index))

@@ -1,15 +1,30 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Dialogs
 
 Panel {
     id: editor
+    objectName: 'localEditor'
     required property var host
     readonly property var q: host.question
     property bool loading: true
     property string loadedQuestionId: ''
     property string loadedAnswerKey: ''
     readonly property bool bubble: typePick.editText === '选择题（填涂型）'
+    // 选择题（填涂型）比主观题多出填涂设置。按可用高度收缩评分规则框，
+    // 把「开始阅卷」的按钮留在首屏；空间富余时仍撑回完整高度。
+    property real fitShrink: 0
+    readonly property int wantedRubricHeight: 150
+    readonly property int rubricMinHeight: bubble ? 28 : 56
+    readonly property int rubricShrinkLimit: wantedRubricHeight - rubricMinHeight
+    function fitRules() {
+        if (!scroll.height || !editor.q) return
+        const shortfall = scroll.contentHeight - scroll.height
+        const fit = Math.max(0, Math.min(rubricShrinkLimit, Math.round(fitShrink + shortfall)))
+        if (fit !== fitShrink) fitShrink = fit
+    }
+    Timer { id: fitTimer; interval: 40; onTriggered: editor.fitRules() }
     readonly property var policies: ['fixed_1','fixed_2','fixed_3','fixed_4','fixed_5','zero','half','half_up','half_down','ratio','ratio_up','ratio_down','ignore_extra_ratio','ignore_extra_half']
     function fill() {
         loading = true
@@ -19,7 +34,6 @@ Panel {
         const key = b.answer_key || ''
         if (id !== loadedQuestionId) materials.checked = false
         if (id !== loadedQuestionId || key !== loadedAnswerKey) keyInput.text = key
-        keyBox.resetPreview()
         loadedQuestionId = id
         loadedAnswerKey = key
         if (!q) { loading = false; return }
@@ -35,13 +49,14 @@ Panel {
         policy.currentIndex = Math.max(0,policies.indexOf(b.policy || 'fixed_2'))
         weights.text = b.weights || ''
         loading = false
+        fitTimer.restart()
     }
-    onQChanged: if (!loading) fill()
+    onQChanged: { if (!loading) fill(); fitTimer.restart() }
+    onBubbleChanged: fitTimer.restart()
     Component.onCompleted: fill()
     function write(key,value) {
         if (!loading && q && q[key] !== value) {
             q[key] = value
-            if (key === 'index' || key === 'sub_count') keyBox.resetPreview()
             host.changed()
         }
     }
@@ -49,7 +64,6 @@ Panel {
         if (!q || loading) return
         const b = Object.assign({},q.bubble || {})
         if (b[key] === value) return
-        if (key === 'option_count') keyBox.resetPreview()
         b[key] = value; write('bubble',b)
     }
     function ruleContext() {
@@ -64,6 +78,16 @@ Panel {
             else if (key !== 'id' && key !== 'mode' && key !== 'project_id') q[key] = data[key]
         }
         fill(); host.changed()
+    }
+    function uploadRoster(path) {
+        if (!q || !path || host.busy) return
+        host.afterSave(function() {
+            ui.upload(host.path + '/roster', {}, {file: path}, function(data) {
+                host.finish()
+                host.showInfo('学生名单核对', data.message || ('已读取 ' + (data.roster_count || 0) + ' 人的名单'))
+                host.reload()
+            }, function(message) { host.fail(message) })
+        }, '正在核对 AI 识别的考生姓名…')
     }
     component NumberEdit: Field {
         required property string fieldKey
@@ -122,18 +146,26 @@ Panel {
     component Section: ColumnLayout {
         property string title
         property string glyph
+        property string note: ''
         default property alias content: inner.data
-        // 标题行右侧的按钮槽：规则补充、截图导入、AI 对话放这里，与标题同排。
+        // 标题行右侧的按钮槽：规则补充、截图导入、AI 对话修改评分规则放这里，与标题同排。
         property alias actions: headerRow.data
-        Layout.fillWidth: true; spacing: 7
-        Rectangle { Layout.fillWidth: true; height: 1; color: ui.line; Layout.topMargin: 3 }
+        Layout.fillWidth: true; spacing: editor.bubble ? 5 : 7
+        Rectangle { Layout.fillWidth: true; height: 1; color: ui.line; Layout.topMargin: editor.bubble ? 1 : 3 }
         RowLayout {
             id: headerRow
             Layout.fillWidth: true; spacing: 6
             Glyph { glyph: parent.parent.glyph; ink: ui.accent; width: 17; height: 17 }
-            Txt { text: parent.parent.title; font.bold: true; font.pixelSize: 15; Layout.fillWidth: true }
+            Txt { text: parent.parent.title; font.bold: true; font.pixelSize: 15; Layout.fillWidth: !parent.parent.note }
+            Txt {
+                visible: !!parent.parent.note
+                text: parent.parent.note
+                color: ui.muted; font.pixelSize: 12
+                Layout.fillWidth: true; Layout.minimumWidth: 0
+                elide: Text.ElideRight
+            }
         }
-        ColumnLayout { id: inner; Layout.fillWidth: true; spacing: 7 }
+        ColumnLayout { id: inner; Layout.fillWidth: true; spacing: editor.bubble ? 5 : 7 }
     }
     ColumnLayout {
         anchors.fill: parent; anchors.margins: 13; spacing: 8
@@ -160,8 +192,11 @@ Panel {
             objectName: 'localQuestionScroll'
             visible: !!editor.q; clip: true; Layout.fillWidth: true; Layout.fillHeight: true
             contentWidth: availableWidth; ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            onHeightChanged: fitTimer.restart()
+            onContentHeightChanged: fitTimer.restart()
+            onVisibleChanged: if (visible) fitTimer.restart()
             ColumnLayout {
-                width: scroll.availableWidth - 12; spacing: 8; enabled: host.editable
+                width: scroll.availableWidth - 12; spacing: editor.bubble ? 5 : 8; enabled: host.editable
                 GridLayout {
                     Layout.fillWidth: true; columns: 2; columnSpacing: 8; rowSpacing: 4
                     Caption { text: '题目名称' }
@@ -185,7 +220,7 @@ Panel {
                     NumberEdit { id: step; fieldKey: 'step' }
                 }
                 ColumnLayout {
-                    visible: editor.bubble; Layout.fillWidth: true; spacing: 8
+                    visible: editor.bubble; Layout.fillWidth: true; spacing: 5
                     RowLayout {
                         Layout.fillWidth: true; spacing: 8
                         BubbleSetting {
@@ -227,6 +262,7 @@ Panel {
                         kind: editor.bubble ? 'soft' : 'normal'
                         textAlignment: editor.bubble ? Text.AlignLeft : Text.AlignHCenter
                         text: (checked ? '收起' : '展开') + (editor.bubble ? '答案' : '题干与答案')
+                        onCheckedChanged: fitTimer.restart()
                     }
                     Item { visible: !editor.bubble; Layout.fillWidth: true }
                     RuleTools {
@@ -241,36 +277,27 @@ Panel {
                 ColumnLayout {
                     id: keyBox
                     visible: materials.checked && editor.bubble; Layout.fillWidth: true; spacing: 7
-                    property bool complete: false
                     readonly property string endpoint: '/questions/' + (editor.q?.id || '') + '/answer-key/'
-                    function resetPreview() {
-                        complete = false
-                        if (keyPreview) keyPreview.text = ''
-                    }
                     Caption { text: '标准答案' }
                     ScrollView {
                         Layout.fillWidth: true; Layout.preferredHeight: 82; clip: true; contentWidth: availableWidth
                         Memo {
                             id: keyInput; objectName: 'localBubbleKey'; wrapMode: TextEdit.Wrap
                             placeholderText: '按题号顺序填写，例如 A, B, CD'
-                            onTextChanged: keyBox.resetPreview()
                         }
                     }
                     Field { id: weights; Layout.fillWidth: true; placeholderText: '各小题分值（可选），留空均分'; onTextEdited: editor.option('weights',text) }
-                    ScrollView {
-                        visible: !!keyPreview.text
-                        Layout.fillWidth: true; Layout.preferredHeight: Math.min(96, keyPreview.contentHeight + keyPreview.topPadding + keyPreview.bottomPadding)
-                        clip: true; contentWidth: availableWidth
-                        Memo { id: keyPreview; objectName: 'localBubbleKeyPreview'; readOnly: true; wrapMode: TextEdit.Wrap }
-                    }
                     RowLayout {
-                        Btn { text: '校验并预览'; compact: true; enabled: !!keyInput.text.trim(); onClicked: host.action('POST',keyBox.endpoint+'preview',{text:keyInput.text},function(d){
-                            keyBox.complete = d.complete
-                            keyPreview.text = '已识别 ' + d.got_count + ' / ' + d.expected_count + ' 题\n' + Object.keys(d.answers).map(k => k+'：'+d.answers[k]).join('　') + '\n' + d.errors.concat(d.warnings).join('\n')
-                        }) }
-                        Btn { text: '确认写入'; compact: true; kind: 'primary'; enabled: keyBox.complete; onClicked: host.action('POST',keyBox.endpoint+'apply',{text:keyInput.text},function(d){
-                            keyInput.text = d.answer_key; keyBox.resetPreview(); host.reload(); ui.toast('答案已写入')
-                        }) }
+                        Btn {
+                            objectName: 'localBubbleKeyApply'
+                            text: '写入评分规则'; compact: true; kind: 'primary'
+                            enabled: !!keyInput.text.trim()
+                            onClicked: host.action('POST',keyBox.endpoint+'apply',{text:keyInput.text},function(d){
+                                keyInput.text = d.answer_key
+                                host.reload()
+                                ui.toast('已写入答案和评分规则，请核对')
+                            })
+                        }
                     }
                 }
                 Section {
@@ -279,9 +306,11 @@ Panel {
                         Btn {
                             id: advanced; text: '规则补充'; compact: true
                             checkable: true; checked: false
+                            onCheckedChanged: fitTimer.restart()
                         },
                         RuleTools {
                             id: chatTools; dense: true; part: "chat"
+                            chatLabel: 'AI 对话修改评分规则'
                             context: editor.ruleContext()
                             flush: function(ok,fail) {
                                 if (host.busy) return fail('请等待当前操作完成')
@@ -291,26 +320,33 @@ Panel {
                             onUpdated: patch => editor.patch(patch)
                         }
                     ]
-                    Note { id: rubric; fieldKey: 'rubric'; hint: '点「起草评分规则」，把参考答案和给分要求告诉助手。'; Layout.preferredHeight: 150 }
+                    Note {
+                        id: rubric; fieldKey: 'rubric'; hint: '点「起草评分规则」，把参考答案和给分要求告诉助手。'
+                        Layout.preferredHeight: editor.wantedRubricHeight - editor.fitShrink
+                        Layout.minimumHeight: editor.rubricMinHeight
+                    }
                     Note { id: extra; visible: advanced.checked; fieldKey: 'extra'; hint: '补充评分要求' }
                     Note { id: anchorsEdit; visible: advanced.checked; fieldKey: 'anchors'; hint: '评分样例，每行一条：分数 | 学生答案' }
                 }
                 Section {
-                    title: '区域选择'; glyph: 'local'
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Txt { Layout.fillWidth: true; wrapMode: Text.Wrap; color: ui.muted; font.pixelSize: 12; text: '进入框选后可连续拖出多块区域，一题跨页或分多处作答都适用。' }
+                    title: '区域选择'; glyph: 'local'; note: '框选答题区域'
+                    // 按钮与「区域选择」标题同一行，省下的纵向空间留给评分规则框。
+                    actions: [
                         Btn {
+                            objectName: 'localSelectAnswerRegion'
                             text: host.previewSelecting ? '完成框选' : '框选答案区域'
-                            kind: host.previewSelecting ? 'primary' : 'normal'
+                            kind: host.previewSelecting ? 'primary' : 'soft'
+                            implicitHeight: 44; font.pixelSize: 15
+                            Layout.preferredWidth: 150; Layout.minimumWidth: 132
                             enabled: host.editable && host.hasPaper
                             onClicked: host.toggleSelecting()
                         }
-                    }
+                    ]
                 }
                 Section {
                     title: '开始阅卷'; glyph: 'online'
-                    RowLayout {
+                    // 用 Flow 而不是 RowLayout：窄窗口下名单按钮自动换行，不会把编辑区撑宽。
+                    Flow {
                         Layout.fillWidth: true; spacing: 4
                         component SmallCheckBox: CheckBox {
                             id: control
@@ -325,7 +361,13 @@ Panel {
                         }
                         SmallCheckBox { id: identify; text: '识别考生信息'; onToggled: { host.project.identify_student = checked; host.changed() } }
                         SmallCheckBox { id: twiceBox; text: '启用双评'; checked: host.doublePass; onToggled: host.doublePass = checked }
-                        Item { Layout.fillWidth: true }
+                        Btn {
+                            objectName: 'localRosterUpload'
+                            text: '提交学生姓名和学号文件'
+                            compact: true; kind: 'soft'; implicitHeight: 30
+                            enabled: host.editable
+                            onClicked: rosterPicker.open()
+                        }
                     }
                     Btn { Layout.fillWidth: true; text: '试运行当前页'; kind: 'soft'; enabled: host.editable && host.hasPaper && !!editor.q && host.change >= 0 && editor.q.regions.length > 0; onClicked: host.trial() }
                     Btn { Layout.fillWidth: true; text: '开始批量自动阅卷'; kind: 'primary'; enabled: host.editable && host.hasPaper && !host.project.blocked_reason; onClicked: host.start(false) }
@@ -334,5 +376,12 @@ Panel {
                 }
             }
         }
+    }
+    FileDialog {
+        id: rosterPicker
+        title: '选择学生姓名和学号名单（Excel 或图片）'
+        fileMode: FileDialog.OpenFile
+        nameFilters: ['学生名单 (*.xlsx *.xlsm *.xls *.csv *.png *.jpg *.jpeg *.bmp *.webp)']
+        onAccepted: editor.uploadRoster(ui.file(selectedFiles[0]))
     }
 }

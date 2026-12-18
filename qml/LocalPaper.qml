@@ -31,6 +31,16 @@ Panel {
         q.template_page = parts.length ? host.page - relative + parts[0].page : null
         host.changed()
     }
+    // 进入手动框选时先删除 AI 框选（「自动识别」），只保留此前手动框出的区域，避免重框时与 AI 框重叠。
+    function toggleSelecting() {
+        if (selecting) { selecting = false; return }
+        trial = null
+        if (q && q.regions.some(r => r.label === '自动识别')) {
+            update(q.regions.filter(r => r.label !== '自动识别'))
+            ui.toast('已清除 AI 框选，请重新框选作答区域')
+        }
+        selecting = true
+    }
     function add(box) {
         if (box.w < .015 || box.h < .01) return
         if (q.regions.some(r => r.page === relative && ['x','y','w','h'].every(k => Math.abs(r[k]-box[k]) < .01))) return ui.toast('这块区域已经框过了')
@@ -206,7 +216,7 @@ Panel {
         RowLayout {
             Layout.fillWidth: true; spacing: 4
             enabled: host.editable && !!paper.q && host.hasPaper
-            Btn { text: paper.selecting ? '完成框选' : '框选作答区'; kind: paper.selecting ? 'primary' : 'soft'; onClicked: { paper.trial = null; paper.selecting = !paper.selecting } }
+            Btn { text: paper.selecting ? '完成框选' : '框选作答区'; kind: paper.selecting ? 'primary' : 'soft'; onClicked: paper.toggleSelecting() }
             Btn { text: '撤销'; enabled: paper.boxes.length > 0 && !paper.trial; onClicked: { const parts = paper.q.regions.slice(); parts.splice(parts.lastIndexOf(paper.boxes[paper.boxes.length-1]),1); paper.update(parts) } }
             Btn { text: '清除本页'; enabled: paper.boxes.length > 0; onClicked: paper.update(paper.q.regions.filter(r => r.page !== paper.relative)) }
             Item { Layout.fillWidth: true }

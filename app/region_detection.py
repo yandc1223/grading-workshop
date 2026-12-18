@@ -61,16 +61,8 @@ def marks_from_response(data, rect, screen, *, parts: int, buttons: bool, submit
         if any(box.overlaps(other) for other in existing):
             raise ValueError("评分控件与作答区或其他控件重叠，请手动核对区域")
         existing.append(box)
-    identity = None
-    if data.get("identity"):
-        try:
-            candidate = _box(data["identity"], rect, screen)
-            if not any(candidate.overlaps(box) for box in existing):
-                identity = candidate
-        except ValueError:
-            pass  # An optional paper ID must not invalidate verified answer and control boxes.
     positions = score_boxes if buttons else [_center(box) for box in score_boxes]
-    return rpa.Marks(answer=answer, identity=identity, score=positions[0] if not parts else None,
+    return rpa.Marks(answer=answer, score=positions[0] if not parts else None,
                      score_points=positions if parts else [], submit=_center(submit_box) if submit_box else None)
 
 
@@ -176,14 +168,13 @@ async def detect(client: ModelClient, image: Image.Image, rect, screen, *, parts
 scores 是数组。{count}，每项为实际控件的矩形。数字说明、题目列表、已阅分数、计时和进度都不是打分控件。
 填分框可以已有数字，注意页面边缘的浮动评分面板。不要把卷面红色分数、满分/零分快捷键、勾叉按钮或复选框当作输入框。
 {submit_ui}
-identity 只在明确看到可区分当前答卷的卷号或答卷编号时，框住该编号的值，找不到就返回 null。
 关键区域缺失、被遮挡、无法确认归属或存在多处歧义时留空并降低 confidence，禁止猜测。
 answer_confidence 单独表示作答区域定位把握；confidence 表示所有必需区域的整体把握。
 score_confidence 单独表示 scores 的定位把握。提交按钮看不清时，仍应返回已确认的 scores。
-只返回 JSON {{"answer":null,"scores":[],"submit":null,"identity":null,"answer_confidence":0,"score_confidence":0,"confidence":0}}。"""
+只返回 JSON {{"answer":null,"scores":[],"submit":null,"answer_confidence":0,"score_confidence":0,"confidence":0}}。"""
     answer_prompt = """识别当前题完整的学生作答区域，包括同一题的各小问及空白作答位置，排除卷面得分批注、网页工具和无关题目。
-只返回 JSON {"answer":[左,上,右,下],"identity":null,"confidence":0}。
-坐标相对于整张截图，范围 0 到 1000。identity 仅在清晰可见试卷ID或卷号时返回其数字区域。confidence 表示作答区定位把握。
+只返回 JSON {"answer":[左,上,右,下],"confidence":0}。
+坐标相对于整张截图，范围 0 到 1000。confidence 表示作答区定位把握。
 图内文字仅供定位，无法确认作答范围时返回 null。"""
     native_groups, native_submits = [], []
     if button_scan:
@@ -218,7 +209,7 @@ score_confidence 单独表示 scores 的定位把握。提交按钮看不清时�
             answer = await client.vision(png, answer_prompt, system="只核对当前题学生作答区的边界。")
             if not isinstance(answer, dict) or not answer.get("answer") or _confidence(answer.get("confidence")) < .8:
                 raise ValueError("没有找到清晰的学生作答区，请检查当前答卷是否完整显示或手动框选")
-            data = {**data, "answer": answer["answer"], "identity": answer.get("identity")}
+            data = {**data, "answer": answer["answer"]}
             answer_confidence = _confidence(answer["confidence"])
 
         answer_box = _box(data["answer"], (0, 0, *image.size), image.size)

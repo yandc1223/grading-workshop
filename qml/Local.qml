@@ -114,7 +114,7 @@ Item {
         action('POST','/detect-card?page='+page,{},review.detect,'正在识别样卷…')
     }
     readonly property bool previewSelecting: preview ? preview.selecting : false
-    function toggleSelecting() { if (preview) { preview.trial = null; preview.selecting = !preview.selecting } }
+    function toggleSelecting() { if (preview) preview.toggleSelecting() }
     function report() {
         afterSave(function() { finish(); ui.projectId = project.id; ui.onlineReport = false; ui.go(2) })
     }

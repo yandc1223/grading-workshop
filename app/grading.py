@@ -11,7 +11,7 @@ from typing import Awaitable, Callable
 import httpx
 from PIL import Image
 
-from . import bubble, card_layout, drawing_grade, local_scores, pdfops, stem_import, store
+from . import bubble, card_layout, drawing_grade, local_scores, pdfops, roster, stem_import, store
 from .card_alignment import CardAlignment
 from .config import load_settings
 from .llm import ModelClient, ModelError, ModelJSONError, object_schema
@@ -2140,6 +2140,13 @@ async def grade_batch(
         job.message = job.message or f"已暂停：已批 {job.done}/{job.total} 份"
     else:
         job.message = f"完成：成功 {job.done - job.failed} 条，失败 {job.failed} 条"
+    # 学生名单已经提交时，批完立刻按名单核对姓名（相似度自动纠错）；没提交则跳过。
+    try:
+        summary = await asyncio.to_thread(roster.reconcile, pid)
+        if summary.get("roster_count") and summary.get("matched"):
+            job.message = (job.message or "") + f"；已按学生名单核对 {len(summary['matched'])} 份"
+    except Exception:
+        pass
     job.running = False
     JOB[pid] = job
     return job

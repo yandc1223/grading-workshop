@@ -24,7 +24,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, StrictInt
 
-from . import answer_generate, answer_import, answer_key, bubble, card_layout, card_pairing, concurrency_sync, docx_import, docx_table, embedded_hub, grading, hub_flow, local_scores, pdfops, report, store
+from . import answer_generate, answer_import, answer_key, bubble, card_layout, card_pairing, concurrency_sync, docx_import, docx_table, embedded_hub, grading, hub_flow, local_scores, pdfops, report, roster, store
 from .card_alignment import CardAlignment, match_exam_page, template_page
 from .desktop_layout import router as desktop_router
 from .rpa_batch import router as rpa_router, stop_for_shutdown
@@ -1485,17 +1485,24 @@ def _apply_answer_key(pid: str, qid: str, payload: dict):
 
     # 按题目小题顺序拼成 bubble.answer_key 期望的逗号格式
     ordered = [parsed.answers[q.index + i] for i in range(q.sub_count)]
+    canonical = answer_key.canonical(text, start_index=q.index, sub_count=q.sub_count,
+                                     option_count=options.option_count)
     updated = q.model_copy(update={
-        "bubble": {**(q.bubble or {}), "answer_key": answer_key.canonical(text, start_index=q.index,
-                                                                          sub_count=q.sub_count,
-                                                                          option_count=options.option_count)},
+        "bubble": {**(q.bubble or {}), "answer_key": canonical},
     })
+    # 手动粘贴答案并「写入评分规则」：同时用当前分值、多选计分和答案生成评分规则。
+    try:
+        sheet = bubble.configured(p, updated)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if sheet is not None:
+        updated = updated.model_copy(update={"rubric": bubble.rule_text(updated, sheet)})
     p = p.model_copy(update={
         "questions": [updated if x.id == qid else x for x in p.questions],
     })
     store.save_project(p)
     return {"ok": True, "answer_key": ", ".join(ordered),
-            "count": len(ordered)}
+            "count": len(ordered), "rubric": updated.rubric}
 
 
 def _current_key(p, q) -> dict[int, str]:
@@ -3439,6 +3446,51 @@ async def rubric_optimize(pid: str, payload: dict = Body(...)):
     except Exception as e:
         raise HTTPException(502, f"模型调用失败：{e}")
     return {"rubric": out}
+
+
+@app.post("/api/projects/{pid}/roster")
+async def upload_roster(pid: str, file: UploadFile):
+    """提交学生姓名和学号名单（Excel / CSV / 图片），并与 AI 识别的姓名核对。
+
+    名单是真实姓名的依据：学号一致，或姓名相似度够高且唯一时，自动把结果与身份
+    里的姓名/学号改正（错别字等情况）；拿不准的留待人工核对，不改动。
+    """
+    await asyncio.to_thread(_project, pid)
+    if grading.get_job(pid).running:
+        raise HTTPException(409, "批阅进行中，请等批阅结束后再提交学生名单")
+    name = file.filename or ""
+    suffix = Path(name).suffix.lower()
+    raw = await asyncio.to_thread(file.file.read)
+    if not raw:
+        raise HTTPException(400, "名单文件为空")
+    if len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(413, "名单文件太大，请只提交学生姓名和学号所在的表格或图片")
+    try:
+        if suffix in roster.EXCEL_SUFFIXES:
+            entries = await asyncio.to_thread(roster.parse_excel, raw)
+        elif suffix == ".csv":
+            entries = await asyncio.to_thread(roster.parse_csv, raw)
+        elif suffix == ".xls":
+            raise HTTPException(400, "暂不支持旧版 .xls，请用 Excel 另存为 .xlsx 后重试")
+        elif suffix in roster.IMAGE_SUFFIXES:
+            entries = await roster.recognize_image(raw)
+        else:
+            raise HTTPException(400, "请上传 Excel（.xlsx / .xlsm / .csv）或图片（.png / .jpg / .webp 等）")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not entries:
+        raise HTTPException(400, "名单中没有读到学生姓名和学号")
+
+    async with _commit_guard(pid) as guard:
+        def work():
+            roster.save_roster(pid, entries, name)
+            return roster.reconcile(pid, entries)
+
+        try:
+            summary = await guard.run(work)
+        except store.ResultsReadError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    return {**summary, "source": name}
 
 
 app.include_router(rpa_router)

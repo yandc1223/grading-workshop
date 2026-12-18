@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-APP_VERSION = "4.1.4"
+APP_VERSION = "4.1.11"
 APP_USER_MODEL_ID = "Yandongchen.GradingWorkshop"
 APP_CREDIT = "由严东晨设计，仅供学习交流"
 APP_WINDOW_TITLE = f"阅卷工坊 · {APP_CREDIT}"

@@ -141,7 +141,7 @@ RuleDialog {
             if (answer.pending) answer.saved = true
             if (sheet.choice) {
                 sheet.busy = false
-                sheet.status = "已填入答案，请核对。"
+                sheet.status = "已写入答案和评分规则，请核对。"
             } else sheet.review()
         })
     }
@@ -228,7 +228,7 @@ RuleDialog {
             Item { Layout.fillWidth: true }
             Btn {
                 kind: "primary"
-                text: sheet.checking ? "确认并生成" : sheet.choice ? "识别并填入答案" : sheet.pending ? "提交并生成评分规则" : "根据资料生成评分规则"
+                text: sheet.checking ? "确认并生成" : sheet.choice ? "识别答案并写入评分规则" : sheet.pending ? "提交并生成评分规则" : "根据资料生成评分规则"
                 enabled: sheet.checking || sheet.pending || (!sheet.choice && sheet.hasText)
                 onClicked: sheet.checking ? sheet.draft() : sheet.submit()
             }

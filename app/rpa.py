@@ -64,33 +64,28 @@ class Box(Point):
 
 class Marks(BaseModel):
     answer: Box
-    identity: Box | None = None
     score: Box | Point | None = None
     score_points: list[Box | Point] = Field(default_factory=list, max_length=100)
     submit: Point | None = None
 
     @model_validator(mode="after")
     def distinct_areas(self):
-        if self.identity and self.identity.overlaps(self.answer):
-            raise ValueError("换卷标识区与答案区不能重叠")
         if self.score_points and self.score is not None:
             raise ValueError("总分框和小题得分框只能使用一种")
         positions = [p for p in (*self.score_points, self.score, self.submit) if p is not None]
         for i, region in enumerate(positions):
             if isinstance(region, Box):
-                others = [self.answer, self.identity, *positions[:i]]
+                others = [self.answer, *positions[:i]]
                 if any(isinstance(b, Box) and region.overlaps(b) for b in others):
-                    raise ValueError("打分按钮区不能与作答、卷号或其他按钮区重叠")
+                    raise ValueError("打分按钮区不能与作答区或其他按钮区重叠")
                 if self.submit and region.x <= self.submit.x < region.x + region.w and region.y <= self.submit.y < region.y + region.h:
                     raise ValueError("提交按钮不能位于打分按钮区内")
         if len({(p.x, p.y) for p in positions}) != len(positions):
             raise ValueError("各得分框和提交按钮必须标在不同的位置")
         for point in positions:
-            if point and any(
-                box and box.x <= point.x < box.x + box.w and box.y <= point.y < box.y + box.h
-                for box in (self.answer, self.identity)
-            ):
-                raise ValueError("写分或提交位置不能落在答案区和换卷标识区内")
+            if (point and self.answer.x <= point.x < self.answer.x + self.answer.w
+                    and self.answer.y <= point.y < self.answer.y + self.answer.h):
+                raise ValueError("写分或提交位置不能落在答案区内")
         return self
 
 
@@ -196,7 +191,7 @@ def check_operator(operator: Window | None, target: Window, marks: Marks, *, wri
         if _moving_window(operator.owner[0]) == hwnd:
             raise OperatorBlocked("正在移动阅卷工坊，已暂停。松开窗口后自动继续。")
         rect = win32gui.GetWindowRect(hwnd)
-        regions = [marks.answer, marks.identity]
+        regions = [marks.answer]
         if writing:
             regions.extend([marks.score, *marks.score_points, marks.submit])
         left, top, right, bottom = rect
@@ -211,7 +206,7 @@ def check_operator(operator: Window | None, target: Window, marks: Marks, *, wri
                 higher = win32gui.GetWindow(target.hwnd, win32con.GW_HWNDPREV)
                 while higher:
                     if higher == hwnd:
-                        place = "作答区或卷号" if region in (marks.answer, marks.identity) else "得分框或提交按钮"
+                        place = "作答区" if region is marks.answer else "得分框或提交按钮"
                         raise OperatorBlocked(f"阅卷工坊盖住了{place}，移开后自动继续。")
                     higher = win32gui.GetWindow(higher, win32con.GW_HWNDPREV)
                 break
@@ -603,4 +598,3 @@ def fill_scores(window: Window, fields: list[tuple[Point, float]], submit_pos: P
         pyautogui.click(*window.coords(submit_pos))
     else:
         pyautogui.press(submit_key)
-

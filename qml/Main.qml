@@ -4,7 +4,7 @@ import QtQuick.Layouts
 
 ApplicationWindow {
     id: win
-    title: '阅卷工坊 4.1.4 · 由严东晨设计，仅供学习交流' + (ui.windowMarker ? ' ' + ui.windowMarker : '')
+    title: '阅卷工坊 4.1.11 · 由严东晨设计，仅供学习交流' + (ui.windowMarker ? ' ' + ui.windowMarker : '')
     visible: true
     // 网阅主界面保持紧凑：宽度够放下工具栏，高度尽量贴合内容。
     readonly property int onlineWidth: 394

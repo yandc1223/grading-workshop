@@ -406,7 +406,6 @@ Item {
                     Tag { label: "答案区"; done: !!root.marks.answer }
                     Tag { label: root.scoreLabel; done: root.scored }
                     Tag { visible: root.needButton || done; label: "提交按钮"; done: !!root.marks.submit }
-                    Tag { visible: done; label: "换卷标识"; done: !!root.marks.identity }
                 }
             }
             Card {

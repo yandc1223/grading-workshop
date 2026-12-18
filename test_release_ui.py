@@ -18,9 +18,7 @@ sandbox = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 os.environ.update(GRADER_DATA_DIR=sandbox.name, GRADER_PORT='0', GRADER_MOCK='1',
                   QT_QPA_PLATFORM='offscreen', QT_QUICK_BACKEND='software', QT_QPA_FONTDIR=sandbox.name)
 for f in ('msyh.ttc', 'msyhbd.ttc', 'segoeui.ttf', 'seguisym.ttf'):
-    source = Path('C:/Windows/Fonts') / f
-    if source.exists():
-        shutil.copyfile(source, sandbox.name + '/' + f)
+    shutil.copyfile('C:/Windows/Fonts/' + f, sandbox.name + '/' + f)
 QSettings.setDefaultFormat(QSettings.IniFormat)
 QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, sandbox.name)
 exec_app = QApplication.exec
@@ -157,7 +155,7 @@ def run():
         hit('删除', desk); yield 350
         hit('确认'); yield 850
         assert expr('project.questions.length', desk) == 1
-        for label in ('截图导入','AI 对话'):
+        for label in ('截图导入','AI 对话修改评分规则'):
             hit(label); yield 400
             hit('关闭'); yield 350
         for label in ('展开题干与答案', '收起题干与答案', '规则补充', '规则补充'):
@@ -200,23 +198,31 @@ def run():
         original_count = count.property('text')
         enter(count, '2'); yield 700
         hit('展开答案'); yield 350
-        assert key.isVisible() and not btn('确认写入').isEnabled()
+        assert key.isVisible() and not btn('写入评分规则').isEnabled()
+        assert not any(x.property('text') == '校验并预览' for x in tree(desk) if x.isVisible())
+        assert not any(x.objectName() == 'localBubbleKeyPreview' for x in tree(desk))
         yield from reveal(key, scroll)
         enter(key, 'A'); yield 200
-        yield from reveal(btn('校验并预览'), scroll)
-        hit('校验并预览'); yield 500
-        preview = named('localBubbleKeyPreview')
-        assert '1 / 2' in preview.property('text') and not btn('确认写入').isEnabled(), (preview.property('text'), key.property('text'))
+        assert btn('写入评分规则').isEnabled()
+        yield from reveal(btn('写入评分规则'), scroll)
+        hit('写入评分规则')
+        for _ in range(40):
+            yield 100
+            if expr('!busy', desk):
+                break
+        assert expr('!question.bubble.answer_key && !busy', desk), expr('JSON.stringify(question.bubble)', desk)
         yield from reveal(key, scroll)
         enter(key, 'A, EC'); yield 200
-        assert not btn('确认写入').isEnabled() and not preview.isVisible()
-        yield from reveal(btn('校验并预览'), scroll)
-        hit('校验并预览'); yield 550
-        assert '2 / 2' in preview.property('text') and 'CE' in preview.property('text') and btn('确认写入').isEnabled(), preview.property('text')
-        yield from reveal(btn('确认写入'), scroll)
-        hit('确认写入'); yield 850
-        assert expr('question.bubble.answer_key === "A, CE" && !busy', desk), expr('JSON.stringify(question.bubble)', desk)
+        yield from reveal(btn('写入评分规则'), scroll)
+        hit('写入评分规则')
+        for _ in range(40):
+            yield 100
+            if expr('question.bubble.answer_key === "A, CE" && !busy', desk):
+                break
+        assert expr('question.bubble.answer_key === "A, CE" && !busy && !dirty', desk), expr('JSON.stringify(question.bubble)', desk)
         assert key.property('text') == 'A, CE'
+        assert expr('question.rubric.includes("共 2 小题") && question.rubric.includes("少选得 3 分") '
+                    '&& question.rubric.includes("2. CE")', desk), expr('question.rubric', desk)
         yield from reveal(btn('收起答案'), scroll)
         hit('收起答案'); yield 250
         assert not key.isVisible()
@@ -261,6 +267,10 @@ def run():
         assert not desk.property('doublePass')
         hit('试运行当前页'); yield 1500
         hit('关闭'); yield 350
+        # 4.1.8 起写入标准答案会同时写入评分规则；这里清空它，保留「没有规则不能出分」的检查。
+        note = next(x for x in tree(desk) if x.property('fieldKey') == 'rubric')
+        note.setProperty('text', ''); yield 1000
+        assert expr('!question.rubric && !dirty && !busy', desk)
         hit('开始批量自动阅卷'); yield 350
         hit('确认'); yield 700
         assert expr('!running && !job.done',desk), 'empty rubric must not produce scores'

@@ -379,6 +379,15 @@ async def local_rubric_images(request: Request, payload: LocalImageRequest):
         current.bubble["answer_key"] = materials.pop("answer_key")
     for key, value in materials.items():
         setattr(current, key, value)
+    # 选择题（填涂型）截图识别答案后，把分值、多选计分方式与标准答案写成评分规则。
+    if ((current.question_type or latest.question_type) == bubble.QUESTION_TYPE
+            and current.bubble.get("answer_key")):
+        try:
+            sheet = bubble.configured(latest, current)
+        except ValueError:
+            sheet = None
+        if sheet is not None:
+            current.rubric = bubble.rule_text(current, sheet)
     return _save_local_question(latest, current, settings, expected=question)
 
 

@@ -47,23 +47,11 @@ DUPLICATE_WAIT_MESSAGE = "当前答卷与已提交过的答卷相同，已暂停
 # 是纸张上真的没写字。真正要防的「同一份卷子被拍了两次」在空白卷上
 # 没有意义 —— 反正都是 0 分，重复批也不会出错分。
 MIN_INK_FOR_DUPLICATE = 40
-# == 2026-12-11 新增（验收者 vf-274 实测 + 用户选择）==
-#
-# 换卷确认里还有一条判重路径用的是
-#     next_sheet.matches(current, identity_only=True, ...)
-# 它和 SubmittedSheets.__contains__ 是**两条独立的路**。
-# 2.7.3 只修了 __contains__，漏了这条，所以「连续两张全白、都没卷号」时
-# 仍然会报「当前答卷与已提交过的答卷相同，已暂停阅卷」。
-#
-# 用户对这件事的选择是：
-#   「继续批阅，但提示『疑似未换卷』让自己判断」
-#
-# 所以：低墨量（几乎全白）且没有卷号可比时，**不判重复、不暂停**，
-# 只在 job.message 上留一句提示。老师能看到，也不会被卡住。
-#
-# 为什么可以放行：两张空白卷都是 0 分，重复批不会出错分。
-# 真正要防的「同一张卷子被拍两次」在空白卷上没有意义。
-NEAR_BLANK_MESSAGE = "提示：这一份几乎全空白，且没有卷号可比对，已按新答卷继续批阅。若平台其实没换卷，请核对。"
+# 4.1.5 起不再单独框选卷号区域，换卷只比较作答画面。
+# 连续两张几乎空白的答卷在视觉上无法区分，沿用用户的选择：
+# 「继续批阅，但提示『疑似未换卷』让自己判断」——不判重复、不暂停，
+# 只在 job.message 上留一句提示。两张空白卷都是 0 分，重复批不会出错分。
+NEAR_BLANK_MESSAGE = "提示：这一份几乎全空白，无法通过作答画面确认换卷，已按新答卷继续批阅。若平台其实没换卷，请核对。"
 SubmitMode = Literal["enter", "double_enter", "", "button_enter", "auto"]
 ReviewKind = Literal["unreadable", "diagram"]
 
@@ -165,21 +153,19 @@ class Capture:
 @dataclass
 class Sheet:
     answer: Image.Image
-    identity: Image.Image | None
     answer_comparison: Image.Image | None = None
 
     @cached_property
-    def key(self) -> tuple[bytes, bytes | None]:
-        identity = rpa.signature(self.identity) if self.identity is not None else None
-        return rpa.signature(self.answer), identity
+    def key(self) -> bytes:
+        return rpa.signature(self.answer)
 
     @cached_property
     def comparison_key(self) -> bytes:
-        return rpa.signature(self.answer_comparison) if self.answer_comparison is not None else self.key[0]
+        return rpa.signature(self.answer_comparison) if self.answer_comparison is not None else self.key
 
     @property
     def identifier(self) -> bytes:
-        return self.key[1] or self.comparison_key
+        return self.comparison_key
 
     @cached_property
     def answer_ink(self) -> tuple[tuple[int, int], int, int]:
@@ -198,7 +184,7 @@ class Sheet:
         mask = int.from_bytes(pixels.tobytes(), "big")
         return ink.size, mask, mask.bit_count()
 
-    def matches(self, other: Sheet, *, identity_only: bool = False, allow_interface_changes: bool = False) -> bool:
+    def matches(self, other: Sheet, *, allow_interface_changes: bool = False) -> bool:
         """判断「这两次截取是不是同一份卷子的同一个画面」。
 
         这是**视觉同一性**判断，用于：
@@ -220,16 +206,6 @@ class Sheet:
         #
         # 两者语义不同，不能共用一套判据。
         """
-        if self.identity is None or other.identity is None:
-            if self.identity is not other.identity:
-                return False
-        else:
-            if (self.key[1] != other.key[1]
-                    and not rpa.same_screen_image(self.identity, other.identity)
-                    and not rpa.same_shifted_ink(self.identity, other.identity)):
-                return False
-            if identity_only:
-                return True
         return self.same_answer(other, allow_interface_changes=allow_interface_changes)
 
     def same_answer(self, other: Sheet, *, allow_interface_changes: bool = False) -> bool:
@@ -244,7 +220,7 @@ class Sheet:
         # 「空白卷不算重复提交」这件事由 SubmittedSheets.__contains__ 负责，
         # 那里才是判重语义。
         """
-        if self.key[0] == other.key[0] or rpa.same_screen_image(
+        if self.key == other.key or rpa.same_screen_image(
             self.answer, other.answer, ignore_light_background=allow_interface_changes
         ):
             return True
@@ -274,9 +250,8 @@ class SubmittedSheets:
         if sheet.answer_ink[2] < MIN_INK_FOR_DUPLICATE:
             return
         self.identifiers.add(sheet.identifier)
-        if sheet.identity is None:
-            size, mask, ink_count = sheet.answer_ink
-            self.ink_by_size.setdefault(size, {})[mask] = ink_count
+        size, mask, ink_count = sheet.answer_ink
+        self.ink_by_size.setdefault(size, {})[mask] = ink_count
 
     def __contains__(self, sheet: Sheet) -> bool:
         # == 2026-12-11 修复（用户实测：空白卷被误判「答卷相同」）==
@@ -286,8 +261,7 @@ class SubmittedSheets:
             return False
         if sheet.identifier in self.identifiers:
             return True
-        # A different marked paper number distinguishes otherwise similar answers.
-        if sheet.identity is not None or not self.ink_by_size:
+        if not self.ink_by_size:
             return False
         size, mask, ink_count = sheet.answer_ink
         # == 2026-12-11 修复（用户实测：空白卷被误判「答卷相同」）==
@@ -578,17 +552,13 @@ async def rubric(request: Request, payload: RubricRequest):
 
 
 def _read_sheet(image: Image.Image, layout: Layout) -> Sheet:
-    marker = rpa.crop(image, layout.identity) if layout.identity else None
-    identity = marker if marker is not None and rpa.has_content(marker) else None
     answer = rpa.crop(image, layout.answer)
-    return Sheet(answer, identity, rpa.answer_without_controls(answer, layout, image.size))
+    return Sheet(answer, rpa.answer_without_controls(answer, layout, image.size))
 
 
 def _capture_sheet(window: rpa.Window, layout: Layout) -> Sheet:
     window.ensure_available()
     window.ensure_box(layout.answer)
-    if layout.identity:
-        window.ensure_box(layout.identity)
     image = rpa.grab_screen()
     window.ensure_available()
     if image.size != window.screen:
@@ -819,7 +789,7 @@ async def trial(request: Request, layout: Layout):
         raise HTTPException(409, "框选已过期，请重新选择答案区域")
     if snapshot.marks and any(
         getattr(layout, field) != getattr(snapshot.marks, field)
-        for field in ("answer", "identity", "score", "score_points", "submit")
+        for field in ("answer", "score", "score_points", "submit")
     ):
         raise HTTPException(409, "标记已变化，请重新框选")
     project, question = _question(layout)
@@ -843,8 +813,6 @@ async def trial(request: Request, layout: Layout):
     _busy = True
     try:
         sheet = await asyncio.to_thread(_capture_sheet, snapshot.window, layout)
-        if layout.identity and sheet.identity is None:
-            raise HTTPException(400, "换卷标识区是空白的，请框住稳定可见的卷号或答卷编号")
         try:
             result = await _score(client, sheet, project, question, double_pass=double_pass, speed=speed, split=split)
         except ModelJSONError:
@@ -1109,9 +1077,6 @@ async def _verify_before_write(trial: Trial, job: Job, scored: Sheet, message: s
         current, waited = await _read_current(trial, job, writing=writing)
         if waited:
             consecutive = 0
-        if trial.layout.identity and (current.identity is None or scored.identity is None):
-            consecutive = 0
-            continue
         if attempt == 0 and current.matches(scored):
             return current
         if current.matches(scored, allow_interface_changes=True):
@@ -1135,10 +1100,7 @@ async def _recapture_current(trial: Trial, job: Job, number: int, submitted: Sub
         sheet, waited = await _read_current(trial, job)
         if waited:
             prior = None
-        if trial.layout.identity and sheet.identity is None:
-            job.message = "当前卷号暂未显示，等待答卷加载后继续。"
-            prior = None
-        elif sheet in submitted:
+        if sheet in submitted:
             job.duplicate_wait = True
             job.message = DUPLICATE_WAIT_MESSAGE
             prior = None
@@ -1282,7 +1244,7 @@ async def _next_sheet(trial: Trial, job: Job, current: Sheet, seen: SubmittedShe
         job.message = f"已等待超过 {waited:g} 秒，未检测到新答卷。请确认是否结束本次批阅。"
 
     try:
-        # 重复答卷或暂时拿不到卷号时仍持续观察。原先这里无限等待，永远不会
+        # 重复答卷时仍持续观察。原先这里无限等待，永远不会
         # 触发超时；现在只询问操作者，绝不把“没看到下一份”当作已完成。
         while True:
             await asyncio.sleep(.22)
@@ -1293,17 +1255,13 @@ async def _next_sheet(trial: Trial, job: Job, current: Sheet, seen: SubmittedShe
                 previous = None
                 duplicate_since = None
             now = time.monotonic()
-            has_identity = not trial.layout.identity or next_sheet.identity is not None
             # 判重有两个独立来源：
             #   a) next_sheet in seen  -> 真的已经提交过这一份（__contains__ 内部
             #      已经对空白卷返回 False，这里不用再管）
-            #   b) matches(current, identity_only=True) -> 与「上一份」画面相同
-            #      「连续两张全白 + 都没卷号」卡在这里，2.7.3 漏了这条路径。
-            already_submitted = has_identity and (next_sheet in seen)
-            looks_same_as_previous = has_identity and next_sheet.matches(
-                current, identity_only=True, allow_interface_changes=True,
-            )
-            # 两张纸都几乎没有墨迹、且都拿不到卷号 -> 视觉上无法区分是否换卷。
+            #   b) matches(current) -> 与「上一份」画面相同。
+            already_submitted = next_sheet in seen
+            looks_same_as_previous = next_sheet.matches(current, allow_interface_changes=True)
+            # 两张纸都几乎没有墨迹 -> 视觉上无法区分是否换卷。
             # 沿用用户选择：继续批阅但留下提示；这里仍不把空白卷当作重复提交。
             if looks_same_as_previous and not already_submitted:
                 if (next_sheet.answer_ink[2] < MIN_INK_FOR_DUPLICATE
@@ -1311,7 +1269,7 @@ async def _next_sheet(trial: Trial, job: Job, current: Sheet, seen: SubmittedShe
                     looks_same_as_previous = False
                     job.note = NEAR_BLANK_MESSAGE
             duplicate = already_submitted or looks_same_as_previous
-            waiting_without_new = duplicate or not has_identity
+            waiting_without_new = duplicate
 
             if waiting_without_new:
                 if prefetched and on_candidate:
@@ -1393,8 +1351,6 @@ async def _next_sheet(trial: Trial, job: Job, current: Sheet, seen: SubmittedShe
 
             if not offer_finish and not job.duplicate_wait and now >= deadline:
                 message = "超时未确认换卷，可能已到末卷或平台要求额外操作"
-                if not trial.layout.identity:
-                    message += "。相同作答可标记卷号来区分"
                 raise rpa.StopGrading(message)
             if (offer_finish and finish_since is None and choice is None
                     and job.end_prompt is None and now >= deadline):
@@ -1446,7 +1402,7 @@ async def _run(trial: Trial, job: Job, batch: bool, wait_seconds: int, *,
                     raise SheetMismatch(f"写分前答卷已变化，{label}未提交。")
                 input_started = True
             elif guard_during_input:
-                if not _current(trial).matches(current, identity_only=True, allow_interface_changes=True):
+                if not _current(trial).matches(current, allow_interface_changes=True):
                     raise rpa.StopGrading("填分期间答卷发生变化，请核对平台记录")
 
         def on_submit() -> None:
@@ -1480,7 +1436,7 @@ async def _run(trial: Trial, job: Job, batch: bool, wait_seconds: int, *,
             if layout.key in ("double_enter", "button_enter"):
                 rpa.confirm_with_enter(
                     trial.window, _check_stop,
-                    lambda: _current(trial).matches(current, identity_only=True, allow_interface_changes=True),
+                    lambda: _current(trial).matches(current, allow_interface_changes=True),
                 )
         except Exception as exc:
             if prior is not None and not reached_submit:
@@ -1532,8 +1488,6 @@ async def _run(trial: Trial, job: Job, batch: bool, wait_seconds: int, *,
         with rpa.keep_operator_visible(trial.operator, trial.window):
             if trial.last_submission is None:
                 current, _ = await _read_current(trial, job)
-                if layout.identity and current.identity is None:
-                    raise rpa.StopGrading("当前答卷的换卷标识区为空，请核对卷号位置。本份未提交。")
             else:
                 submitted_sheet, submitted_at = trial.last_submission
                 submitted.add(submitted_sheet)
@@ -1655,7 +1609,7 @@ async def _run(trial: Trial, job: Job, batch: bool, wait_seconds: int, *,
                         await _wait_if_paused(job)
                         current = await _verify_before_write(
                             trial, job, current,
-                            f"第 {number} 份作答或卷号与评分截图持续不符，本份未提交。请核对当前答卷后重新试运行。",
+                            f"第 {number} 份作答与评分截图持续不符，本份未提交。请核对当前答卷后重新试运行。",
                             writing=True)
                         if job.pause_state:
                             continue

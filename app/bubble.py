@@ -129,6 +129,42 @@ def configured(project: ProjectMeta, q: Question) -> AnswerSheet | None:
     return AnswerSheet(options, key, points)
 
 
+_POLICY_RULES = {
+    "zero": "错选、多选、少选均得 0 分",
+    "half": "少选且无错选、无多选，得该小题满分的一半",
+    "half_up": "少选且无错选、无多选，得该小题满分的一半（向上取整）",
+    "half_down": "少选且无错选、无多选，得该小题满分的一半（向下取整）",
+    "ratio": "少选且无错选、无多选，按选对选项数占标准答案项数的比例得分",
+    "ratio_up": "少选且无错选、无多选，按比例得分（向上取整）",
+    "ratio_down": "少选且无错选、无多选，按比例得分（向下取整）",
+    "ignore_extra_ratio": "多选标准答案之外的选项不扣分；少选且无错选，按选对选项数占标准答案项数的比例得分",
+    "ignore_extra_half": "多选标准答案之外的选项不扣分；少选且无错选，得该小题满分的一半",
+}
+for _n in range(1, 6):
+    _POLICY_RULES[f"fixed_{_n}"] = f"错选或多选得 0 分，少选得 {_n} 分"
+
+
+def rule_text(question: Question, sheet: AnswerSheet) -> str:
+    """填涂题的评分规则文本：小题分值、多选计分方式和标准答案。"""
+    def number(value: Decimal) -> str:
+        return f"{round(float(value), 4):g}"
+
+    points = sheet.points
+    total = number(Decimal(str(question.full_score)))
+    if all(point == points[0] for point in points):
+        header = f"共 {question.sub_count} 小题，每小题 {number(points[0])} 分，满分 {total} 分。"
+    else:
+        header = (f"共 {question.sub_count} 小题，满分 {total} 分；"
+                  f"各小题分值依次为：{'、'.join(number(point) for point in points)} 分。")
+    if any(len(value) > 1 for value in sheet.key):
+        scoring = ("每小题全部选对得该小题满分；"
+                   + _POLICY_RULES[sheet.options.policy] + "；未作答得 0 分。")
+    else:
+        scoring = "每小题答对得该小题满分；答错或未作答得 0 分。"
+    key = "　".join(f"{question.index + i}. {value}" for i, value in enumerate(sheet.key))
+    return header + "\n" + scoring + "\n标准答案：" + key
+
+
 def _points(selected: str, expected: str, full: Decimal, policy: Policy) -> Decimal:
     if selected == expected:
         return full
